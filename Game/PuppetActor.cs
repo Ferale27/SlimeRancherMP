@@ -73,7 +73,9 @@ namespace SlimeRancherMP.Game
                 if (WorldSyncController.Instance != null)
                 {
                     Vector3 vel = _rb != null ? _rb.velocity : Vector3.zero;
-                    WorldSyncController.Instance.ReleaseActorOwnership(HostActorId, transform.position, transform.rotation, vel);
+                    Vector3 safePos = WorldSyncController.ClampSafeSpawnPosition(transform.position, ref vel);
+                    transform.position = safePos;
+                    WorldSyncController.Instance.ReleaseActorOwnership(HostActorId, safePos, transform.rotation, vel);
                 }
                 SetLocalOwnership(false);
                 _targetPos = transform.position;

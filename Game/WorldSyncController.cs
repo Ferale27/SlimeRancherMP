@@ -74,6 +74,62 @@ namespace SlimeRancherMP.Game
             }
         }
 
+        /// <summary>
+        /// Clamps an expelled/released world position against terrain and solid walls
+        /// from the player's eye/chest line so items never spawn below one-sided ground colliders.
+        /// </summary>
+        public static Vector3 ClampSafeSpawnPosition(Vector3 desiredPos, ref Vector3 vel)
+        {
+            if (SceneContext.Instance == null || SceneContext.Instance.Player == null) return desiredPos;
+            GameObject player = SceneContext.Instance.Player;
+
+            Vector3 origin = Camera.main != null
+                ? Camera.main.transform.position
+                : (player.transform.position + Vector3.up * 1.35f);
+
+            Vector3 delta = desiredPos - origin;
+            float dist = delta.magnitude;
+            if (dist > 0.05f)
+            {
+                Vector3 dir = delta / dist;
+                RaycastHit[] hits = Physics.RaycastAll(origin, dir, dist + 0.35f, ~0, QueryTriggerInteraction.Ignore);
+                float bestDist = float.MaxValue;
+                bool foundHit = false;
+                RaycastHit bestHit = default(RaycastHit);
+
+                for (int i = 0; i < hits.Length; i++)
+                {
+                    Collider col = hits[i].collider;
+                    if (col == null) continue;
+                    if (col.transform.IsChildOf(player.transform)) continue;
+                    if (col.GetComponentInParent<Identifiable>() != null) continue;
+                    if (hits[i].distance < bestDist)
+                    {
+                        bestDist = hits[i].distance;
+                        bestHit = hits[i];
+                        foundHit = true;
+                    }
+                }
+
+                if (foundHit)
+                {
+                    desiredPos = bestHit.point + bestHit.normal * 0.32f;
+                    float intoSurface = Vector3.Dot(vel, bestHit.normal);
+                    if (intoSurface < 0f)
+                    {
+                        vel = Vector3.ProjectOnPlane(vel, bestHit.normal) + bestHit.normal * 1.25f;
+                    }
+                }
+            }
+
+            float minFloorY = player.transform.position.y + 0.25f;
+            if (vel.y < -0.5f && desiredPos.y < minFloorY)
+            {
+                desiredPos.y = minFloorY;
+            }
+            return desiredPos;
+        }
+
         private void Awake()
         {
             if (Instance != null && Instance != this)

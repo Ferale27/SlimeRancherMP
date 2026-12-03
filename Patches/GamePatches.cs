@@ -577,7 +577,9 @@ namespace SlimeRancherMP.Patches
                 PuppetActor puppet = toExpel.GetComponent<PuppetActor>();
                 Rigidbody rbHeld = toExpel.GetComponent<Rigidbody>();
                 Vector3 velHeld = rbHeld != null ? rbHeld.velocity : Vector3.zero;
-                WorldSyncController.Instance.ReleaseActorOwnership(hostId, toExpel.transform.position, toExpel.transform.rotation, velHeld);
+                Vector3 safePosHeld = WorldSyncController.ClampSafeSpawnPosition(toExpel.transform.position, ref velHeld);
+                toExpel.transform.position = safePosHeld;
+                WorldSyncController.Instance.ReleaseActorOwnership(hostId, safePosHeld, toExpel.transform.rotation, velHeld);
                 if (puppet != null) puppet.SetLocalOwnership(false);
                 return;
             }
@@ -590,13 +592,14 @@ namespace SlimeRancherMP.Patches
 
                 Rigidbody rb = spawnedObj.GetComponent<Rigidbody>();
                 Vector3 vel = rb != null ? rb.velocity : Vector3.zero;
+                Vector3 safePos = WorldSyncController.ClampSafeSpawnPosition(spawnedObj.transform.position, ref vel);
                 RegionRegistry.RegionSetId reg = RegionRegistry.RegionSetId.HOME;
                 if (SceneContext.Instance != null && SceneContext.Instance.RegionRegistry != null)
                 {
                     reg = SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId();
                 }
 
-                WorldSyncController.Instance.RequestHostSpawnActor(ident, reg, spawnedObj.transform.position, spawnedObj.transform.rotation, vel);
+                WorldSyncController.Instance.RequestHostSpawnActor(ident, reg, safePos, spawnedObj.transform.rotation, vel);
                 WorldSyncController.DestroyTempClientObject(spawnedObj);
             }
         }

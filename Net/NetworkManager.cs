@@ -55,6 +55,7 @@ namespace SlimeRancherMP.Net
         private bool _handshakeDone;
         private string _lastHostIp;
         private int _lastHostPort;
+        private string _sessionClientUuid;
 
         public IEnumerable<RemotePlayerInfo> RemotePlayers { get { return _players.Values; } }
         public int PlayerCount { get { return IsConnectedOrHosting ? (1 + _players.Count) : 0; } }
@@ -269,10 +270,11 @@ namespace SlimeRancherMP.Net
         private void SendHandshake()
         {
             string name = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
+            string uuidToSend = !string.IsNullOrEmpty(_sessionClientUuid) ? _sessionClientUuid : SessionIdentity.LocalPlayerUuid;
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(NetPacket.ProtocolVersion);
-                pw.WriteString(SessionIdentity.LocalPlayerUuid);
+                pw.WriteString(uuidToSend);
                 pw.WriteString(name);
                 _transport.SendToServer(PacketType.Handshake, pw.ToArray(), true);
             }
@@ -476,9 +478,13 @@ namespace SlimeRancherMP.Net
             int currency = pr.ReadInt32();
             int count = pr.ReadInt32();
 
-            if (!string.IsNullOrEmpty(assignedUuid) && assignedUuid != SessionIdentity.LocalPlayerUuid)
+            if (!string.IsNullOrEmpty(assignedUuid))
             {
-                SessionIdentity.SetSessionPlayerUuid(assignedUuid);
+                _sessionClientUuid = assignedUuid;
+                if (assignedUuid != SessionIdentity.LocalPlayerUuid)
+                {
+                    SessionIdentity.SetSessionPlayerUuid(assignedUuid);
+                }
             }
 
             string localName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";

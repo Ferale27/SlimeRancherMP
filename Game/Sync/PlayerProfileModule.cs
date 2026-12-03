@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
 using MonomiPark.SlimeRancher.DataModel;
 using SlimeRancherMP.Core;
 using SlimeRancherMP.Net;
@@ -8,11 +10,13 @@ namespace SlimeRancherMP.Game.Sync
 {
     /// <summary>
     /// Separates per-player Vacpack inventory, upgrades, and position keyed by PlayerUUID
-    /// from the shared world SavedGame, so reconnecting players or host-migrated sessions
-    /// preserve personal gear.
+    /// from the shared world SavedGame, so new players spawn cleanly at the Ranch House
+    /// with an empty Vacpack and reconnecting players preserve personal gear.
     /// </summary>
     public sealed class PlayerProfileModule
     {
+        private static readonly FieldInfo RespawnerInitPosField = AccessTools.Field(typeof(vp_PlayerRespawner), "m_InitialPosition");
+
         public sealed class PlayerProfileData
         {
             public string PlayerUuid;
@@ -57,8 +61,18 @@ namespace SlimeRancherMP.Game.Sync
         public void SendSavedProfileToPeerIfExists(int peerId, string playerUuid)
         {
             if (!SessionAuthority.IsLocalAuthority || string.IsNullOrEmpty(playerUuid)) return;
+
             PlayerProfileData profile;
-            if (!_profilesByUuid.TryGetValue(playerUuid, out profile) || profile == null) return;
+            if (!_profilesByUuid.TryGetValue(playerUuid, out profile) || profile == null)
+            {
+                profile = CreateFreshDefaultProfile(playerUuid);
+                _profilesByUuid[playerUuid] = profile;
+                Plugin.Log.LogInfo("[SRMP] Creando perfil inicial limpio para jugador " + (playerUuid.Length >= 8 ? playerUuid.Substring(0, 8) : playerUuid));
+            }
+            else
+            {
+                Plugin.Log.LogInfo("[SRMP] Restaurando perfil guardado para jugador " + (playerUuid.Length >= 8 ? playerUuid.Substring(0, 8) : playerUuid));
+            }
 
             NetworkManager net = NetworkManager.Instance;
             if (net == null) return;
@@ -68,6 +82,42 @@ namespace SlimeRancherMP.Game.Sync
                 WriteProfile(pw, profile);
                 net.SendToPeer(peerId, PacketType.PlayerProfileSync, pw.ToArray());
             }
+        }
+
+        private static PlayerProfileData CreateFreshDefaultProfile(string playerUuid)
+        {
+            PlayerProfileData data = new PlayerProfileData();
+            data.PlayerUuid = playerUuid;
+            data.InstanceId = SessionIdentity.WorldInstanceId;
+            data.Position = GetDefaultRanchSpawnPosition();
+
+            int slotCount = 4;
+            if (SceneContext.Instance != null && SceneContext.Instance.PlayerState != null && SceneContext.Instance.PlayerState.Ammo != null)
+            {
+                slotCount = SceneContext.Instance.PlayerState.Ammo.GetUsableSlotCount();
+            }
+            data.SlotIds = new int[slotCount];
+            data.SlotCounts = new int[slotCount];
+            return data;
+        }
+
+        private static Vector3 GetDefaultRanchSpawnPosition()
+        {
+            if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
+            {
+                vp_PlayerRespawner resp = SceneContext.Instance.Player.GetComponent<vp_PlayerRespawner>();
+                if (resp != null && RespawnerInitPosField != null)
+                {
+                    object val = RespawnerInitPosField.GetValue(resp);
+                    if (val is Vector3)
+                    {
+                        Vector3 initPos = (Vector3)val;
+                        if (initPos != Vector3.zero) return initPos;
+                    }
+                }
+                return SceneContext.Instance.Player.transform.position + Vector3.back * 2.0f;
+            }
+            return Vector3.zero;
         }
 
         public void SendLocalProfileToAuthority()
