@@ -1,0 +1,513 @@
+using System;
+using System.Collections.Generic;
+using SlimeRancherMP.Net;
+using UnityEngine;
+
+namespace SlimeRancherMP.UI
+{
+    public sealed class MultiplayerUI : MonoBehaviour
+    {
+        public static bool ShouldCaptureInput { get; private set; }
+
+        private bool _showMenu = false;
+        private bool _showQaTools = false;
+        private bool _chatFocused = false;
+        private Rect _windowRect = new Rect(30, 120, 440, 560);
+        private Rect _qaWindowRect = new Rect(485, 120, 300, 340);
+        private Vector2 _chatScroll;
+        private Vector2 _playersScroll;
+
+        private string _ipInput = "127.0.0.1";
+        private string _portInput = "27015";
+        private string _nameInput = "Beatrix";
+        private string _chatInput = "";
+        private bool _initializedInputs = false;
+
+        private void Update()
+        {
+            if (Plugin.Instance != null && Plugin.Instance.RunInBackground.Value && !Application.runInBackground)
+            {
+                Application.runInBackground = true;
+            }
+
+            if (!_initializedInputs && Plugin.Instance != null)
+            {
+                _ipInput = Plugin.Instance.DefaultIp.Value;
+                _portInput = Plugin.Instance.DefaultPort.Value.ToString();
+                _nameInput = Plugin.Instance.PlayerName.Value;
+                _initializedInputs = true;
+            }
+
+            if (Input.GetKeyDown(KeyCode.F10))
+            {
+                _showMenu = !_showMenu;
+                if (!_showMenu)
+                {
+                    _chatFocused = false;
+                }
+                UpdateCursorState();
+            }
+
+            if (!_showMenu && Input.GetKeyDown(KeyCode.Y) && !Levels.isSpecial())
+            {
+                _chatFocused = true;
+                UpdateCursorState();
+            }
+
+            if (_chatFocused && Input.GetKeyDown(KeyCode.Escape))
+            {
+                _chatFocused = false;
+                _chatInput = "";
+                UpdateCursorState();
+            }
+
+            ShouldCaptureInput = _showMenu || _chatFocused;
+        }
+
+        private void UpdateCursorState()
+        {
+            if (_showMenu || _chatFocused)
+            {
+                Cursor.visible = true;
+                Cursor.lockState = CursorLockMode.None;
+            }
+            else if (!Levels.isSpecial())
+            {
+                Cursor.visible = false;
+                Cursor.lockState = CursorLockMode.Locked;
+            }
+        }
+
+        private void OnGUI()
+        {
+            NetworkManager net = NetworkManager.Instance;
+            if (net == null) return;
+
+            if (Plugin.Instance != null && Plugin.Instance.ShowHud.Value)
+            {
+                DrawCornerHud(net);
+                DrawChatOverlay(net);
+            }
+
+            if (_chatFocused && !_showMenu)
+            {
+                DrawQuickChatBar(net);
+            }
+
+            if (_showMenu)
+            {
+                _windowRect = GUI.Window(94120, _windowRect, DrawMenuWindow, "SlimeRancherMP v" + Plugin.PluginVersion + "  [F10 Cerrar]");
+                if (_showQaTools)
+                {
+                    _qaWindowRect = GUI.Window(94121, _qaWindowRect, DrawQaWindow, "Herramientas QA (Pruebas)");
+                }
+            }
+        }
+
+        private void DrawCornerHud(NetworkManager net)
+        {
+            string stateText;
+            if (net.Role == NetworkRole.Host)
+            {
+                stateText = string.Format("<b>HOST</b> | Jugadores: {0} | [F10] Menu | [Y] Chat", net.PlayerCount);
+            }
+            else if (net.Role == NetworkRole.Client)
+            {
+                stateText = string.Format("<b>CLIENTE</b> | Jugadores: {0} | {1} ms | [F10] Menu", net.PlayerCount, net.CurrentPingMs);
+            }
+            else
+            {
+                stateText = "SlimeRancherMP | Offline | <b>[F10]</b> Multiplayer";
+            }
+
+            float x = Screen.width - 375f;
+            GUI.Box(new Rect(x, 10f, 365f, 30f), "");
+            GUI.Label(new Rect(x + 10f, 15f, 345f, 22f), stateText);
+        }
+
+        private void DrawChatOverlay(NetworkManager net)
+        {
+            List<ChatEntry> log = net.ChatLog;
+            if (log.Count == 0) return;
+
+            float now = Time.realtimeSinceStartup;
+            float baseY = Screen.height - 190f;
+            int shown = 0;
+
+            for (int i = Math.Max(0, log.Count - 6); i < log.Count; i++)
+            {
+                ChatEntry entry = log[i];
+                if (!_showMenu && !_chatFocused && (now - entry.Timestamp) > 9.0f) continue;
+
+                float y = baseY + shown * 20f;
+                string line = entry.IsSystem
+                    ? string.Format("<color=#FFD166>[*] {0}</color>", entry.Text)
+                    : string.Format("<b>{0}:</b> {1}", entry.Sender, entry.Text);
+                GUI.Label(new Rect(16f, y, 520f, 22f), line);
+                shown++;
+            }
+        }
+
+        private void DrawQuickChatBar(NetworkManager net)
+        {
+            Event e = Event.current;
+            if (e.type == EventType.KeyDown && (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter))
+            {
+                net.SendChat(_chatInput);
+                _chatInput = "";
+                _chatFocused = false;
+                UpdateCursorState();
+                e.Use();
+                return;
+            }
+
+            GUI.Box(new Rect(14f, Screen.height - 52f, 430f, 36f), "");
+            GUI.SetNextControlName("SRMP_QuickChat");
+            _chatInput = GUI.TextField(new Rect(20f, Screen.height - 46f, 345f, 24f), _chatInput, 180);
+            GUI.FocusControl("SRMP_QuickChat");
+
+            if (GUI.Button(new Rect(372f, Screen.height - 46f, 65f, 24f), "Enviar"))
+            {
+                net.SendChat(_chatInput);
+                _chatInput = "";
+                _chatFocused = false;
+                UpdateCursorState();
+            }
+        }
+
+        private void DrawMenuWindow(int id)
+        {
+            NetworkManager net = NetworkManager.Instance;
+            Plugin cfg = Plugin.Instance;
+
+            GUILayout.Label("Estado: <b>" + net.StatusMessage + "</b>");
+            GUILayout.Space(6);
+
+            // Profile
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Nombre:", GUILayout.Width(70));
+            string newName = GUILayout.TextField(_nameInput, 24);
+            if (newName != _nameInput)
+            {
+                _nameInput = newName;
+                if (cfg != null)
+                {
+                    cfg.PlayerName.Value = _nameInput;
+                    cfg.Config.Save();
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            // Connection controls
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("IP:", GUILayout.Width(25));
+            _ipInput = GUILayout.TextField(_ipInput, 48, GUILayout.Width(165));
+            GUILayout.Label("Puerto:", GUILayout.Width(50));
+            _portInput = GUILayout.TextField(_portInput, 6, GUILayout.Width(70));
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+            GUILayout.BeginHorizontal();
+
+            int port;
+            if (!int.TryParse(_portInput, out port) || port < 1 || port > 65535)
+            {
+                port = 27015;
+            }
+
+            GUI.enabled = !net.IsConnectedOrHosting;
+            if (GUILayout.Button("Crear Host", GUILayout.Height(28)))
+            {
+                SaveConnDefaults(port);
+                net.StartHost(port);
+            }
+            if (GUILayout.Button("Unirse (Cliente)", GUILayout.Height(28)))
+            {
+                SaveConnDefaults(port);
+                net.Connect(_ipInput.Trim(), port);
+            }
+            GUI.enabled = net.IsConnectedOrHosting;
+            if (GUILayout.Button("Desconectar", GUILayout.Height(28)))
+            {
+                net.Shutdown();
+            }
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+
+            if (GUILayout.Button(_showQaTools ? "Ocultar Herramientas QA" : "Mostrar Herramientas QA (Pruebas)", GUILayout.Height(24)))
+            {
+                _showQaTools = !_showQaTools;
+            }
+
+            // Sync options
+            if (cfg != null)
+            {
+                GUILayout.Space(8);
+                GUILayout.Label("<b>Opciones de Sincronizacion</b>");
+
+                bool syncChanged = false;
+                bool tTime = GUILayout.Toggle(cfg.SyncTime.Value, " Sincronizar hora del dia (Host)");
+                if (tTime != cfg.SyncTime.Value) { cfg.SyncTime.Value = tTime; syncChanged = true; }
+
+                bool tMoney = GUILayout.Toggle(cfg.SharedMoney.Value, " Newbucks compartidos");
+                if (tMoney != cfg.SharedMoney.Value) { cfg.SharedMoney.Value = tMoney; syncChanged = true; }
+
+                bool tPlots = GUILayout.Toggle(cfg.SyncPlots.Value, " Sincronizar parcelas / corrales del rancho");
+                if (tPlots != cfg.SyncPlots.Value) { cfg.SyncPlots.Value = tPlots; syncChanged = true; }
+
+                bool tActors = GUILayout.Toggle(cfg.SyncActors.Value, " Sincronizar slimes, plorts y comida cercanos");
+                if (tActors != cfg.SyncActors.Value) { cfg.SyncActors.Value = tActors; syncChanged = true; }
+
+                if (syncChanged) cfg.Config.Save();
+            }
+
+            // Players list
+            GUILayout.Space(8);
+            GUILayout.Label("<b>Jugadores en sesion (" + net.PlayerCount + ")</b>");
+            _playersScroll = GUILayout.BeginScrollView(_playersScroll, GUILayout.Height(105));
+            if (!net.IsConnectedOrHosting)
+            {
+                GUILayout.Label("<i>No conectado.</i>");
+            }
+            else
+            {
+                GUILayout.Label(string.Format("• [#{0}] {1} (Tu)", net.LocalPlayerId, _nameInput));
+                foreach (RemotePlayerInfo rp in net.RemotePlayers)
+                {
+                    GUILayout.BeginHorizontal();
+                    string distStr = "";
+                    if (!Levels.isSpecial() && SceneContext.Instance != null && SceneContext.Instance.Player != null)
+                    {
+                        float d = Vector3.Distance(SceneContext.Instance.Player.transform.position, rp.Position);
+                        distStr = string.Format(" ({0:0}m)", d);
+                    }
+                    GUILayout.Label(string.Format("• [#{0}] {1}{2}", rp.PlayerId, rp.Name, distStr));
+                    if (!Levels.isSpecial() && SceneContext.Instance != null && SceneContext.Instance.Player != null)
+                    {
+                        if (GUILayout.Button("TP", GUILayout.Width(36)))
+                        {
+                            vp_FPController ctrl = SceneContext.Instance.Player.GetComponent<vp_FPController>();
+                            if (ctrl != null)
+                            {
+                                ctrl.SetPosition(rp.Position + Vector3.up * 0.5f);
+                            }
+                            else
+                            {
+                                SceneContext.Instance.Player.transform.position = rp.Position + Vector3.up * 0.5f;
+                            }
+                        }
+                    }
+                    GUILayout.EndHorizontal();
+                }
+            }
+            GUILayout.EndScrollView();
+
+            // Chat box inside menu
+            GUILayout.Space(6);
+            GUILayout.Label("<b>Chat</b>");
+            _chatScroll = GUILayout.BeginScrollView(_chatScroll, GUILayout.Height(125));
+            for (int i = 0; i < net.ChatLog.Count; i++)
+            {
+                ChatEntry ce = net.ChatLog[i];
+                string msg = ce.IsSystem
+                    ? string.Format("<color=#FFD166>[*] {0}</color>", ce.Text)
+                    : string.Format("<b>{0}:</b> {1}", ce.Sender, ce.Text);
+                GUILayout.Label(msg);
+            }
+            GUILayout.EndScrollView();
+
+            GUILayout.BeginHorizontal();
+            _chatInput = GUILayout.TextField(_chatInput, 180);
+            if (GUILayout.Button("Enviar", GUILayout.Width(70)))
+            {
+                net.SendChat(_chatInput);
+                _chatInput = "";
+            }
+            GUILayout.EndHorizontal();
+
+            GUI.DragWindow(new Rect(0, 0, 10000, 24));
+        }
+
+        private void SaveConnDefaults(int port)
+        {
+            if (Plugin.Instance == null) return;
+            Plugin.Instance.DefaultIp.Value = _ipInput.Trim();
+            Plugin.Instance.DefaultPort.Value = port;
+            Plugin.Instance.Config.Save();
+        }
+
+        private void DrawQaWindow(int id)
+        {
+            if (Levels.isSpecial() || SceneContext.Instance == null || SceneContext.Instance.Player == null)
+            {
+                GUILayout.Label("<i>Entra al mundo para usar las herramientas QA.</i>");
+                GUI.DragWindow(new Rect(0, 0, 10000, 24));
+                return;
+            }
+
+            GUILayout.Label("<b>Economia y Llaves</b>");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("+1000 Newbucks"))
+            {
+                if (SceneContext.Instance.PlayerState != null)
+                {
+                    SceneContext.Instance.PlayerState.AddCurrency(1000);
+                }
+            }
+            if (GUILayout.Button("+1 Llave Slime"))
+            {
+                if (SceneContext.Instance.PlayerState != null)
+                {
+                    SceneContext.Instance.PlayerState.AddKey();
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+            GUILayout.Label("<b>Spawn delante del jugador</b>");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Pink Slime")) SpawnInFront(Identifiable.Id.PINK_SLIME);
+            if (GUILayout.Button("Pink Plort")) SpawnInFront(Identifiable.Id.PINK_PLORT);
+            if (GUILayout.Button("Zanahoria")) SpawnInFront(Identifiable.Id.CARROT_VEGGIE);
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+            GUILayout.Label("<b>Teletransporte a Bloque A</b>");
+            if (GUILayout.Button("TP a Gordo cercano (sin explotar)"))
+            {
+                TeleportToNearestGordo();
+            }
+            if (GUILayout.Button("TP a TreasurePod cerrado"))
+            {
+                TeleportToNearestPod();
+            }
+            if (GUILayout.Button("TP a Puerta cerrada"))
+            {
+                TeleportToNearestLockedDoor();
+            }
+
+            GUILayout.Space(6);
+            GUILayout.Label("<b>Bloque C (Ciencia y Tiempo)</b>");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("+10 Refineria (Pink)"))
+            {
+                if (SceneContext.Instance.GadgetDirector != null)
+                {
+                    SceneContext.Instance.GadgetDirector.AddToRefinery(Identifiable.Id.PINK_PLORT, 10, false);
+                }
+            }
+            if (GUILayout.Button("Avanzar +6h"))
+            {
+                if (SceneContext.Instance.TimeDirector != null)
+                {
+                    SceneContext.Instance.TimeDirector.FastForwardTo(SceneContext.Instance.TimeDirector.WorldTime() + 21600.0);
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            GUI.DragWindow(new Rect(0, 0, 10000, 24));
+        }
+
+        private static void SpawnInFront(Identifiable.Id ident)
+        {
+            if (GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return;
+            if (SceneContext.Instance == null || SceneContext.Instance.GameModel == null || SceneContext.Instance.Player == null) return;
+
+            GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
+            if (prefab == null) return;
+
+            Transform pt = SceneContext.Instance.Player.transform;
+            Vector3 pos = pt.position + pt.forward * 3.0f + Vector3.up * 1.0f;
+            MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId reg = MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId.HOME;
+            if (SceneContext.Instance.RegionRegistry != null)
+            {
+                reg = SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId();
+            }
+            SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, Quaternion.identity, false);
+        }
+
+        private static void TeleportLocalPlayer(Vector3 targetPos)
+        {
+            GameObject player = SceneContext.Instance.Player;
+            if (player == null) return;
+            vp_FPController ctrl = player.GetComponent<vp_FPController>();
+            if (ctrl != null)
+            {
+                ctrl.SetPosition(targetPos);
+            }
+            else
+            {
+                player.transform.position = targetPos;
+            }
+        }
+
+        private static void TeleportToNearestGordo()
+        {
+            GordoEat[] gordos = UnityEngine.Object.FindObjectsOfType<GordoEat>();
+            Vector3 myPos = SceneContext.Instance.Player.transform.position;
+            GordoEat best = null;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < gordos.Length; i++)
+            {
+                GordoEat g = gordos[i];
+                if (g == null || g.HasPopped()) continue;
+                float d = (g.transform.position - myPos).sqrMagnitude;
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = g;
+                }
+            }
+            if (best != null)
+            {
+                TeleportLocalPlayer(best.transform.position - best.transform.forward * 4.0f + Vector3.up * 1.5f);
+            }
+        }
+
+        private static void TeleportToNearestPod()
+        {
+            TreasurePod[] pods = UnityEngine.Object.FindObjectsOfType<TreasurePod>();
+            Vector3 myPos = SceneContext.Instance.Player.transform.position;
+            TreasurePod best = null;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < pods.Length; i++)
+            {
+                TreasurePod p = pods[i];
+                if (p == null || p.CurrState == TreasurePod.State.OPEN) continue;
+                float d = (p.transform.position - myPos).sqrMagnitude;
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = p;
+                }
+            }
+            if (best != null)
+            {
+                TeleportLocalPlayer(best.transform.position + Vector3.up * 2.0f + Vector3.forward * 2.0f);
+            }
+        }
+
+        private static void TeleportToNearestLockedDoor()
+        {
+            AccessDoor[] doors = UnityEngine.Object.FindObjectsOfType<AccessDoor>();
+            Vector3 myPos = SceneContext.Instance.Player.transform.position;
+            AccessDoor best = null;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < doors.Length; i++)
+            {
+                AccessDoor d = doors[i];
+                if (d == null || d.CurrState != AccessDoor.State.LOCKED) continue;
+                float dist = (d.transform.position - myPos).sqrMagnitude;
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = d;
+                }
+            }
+            if (best != null)
+            {
+                TeleportLocalPlayer(best.transform.position - best.transform.forward * 3.5f + Vector3.up * 1.5f);
+            }
+        }
+    }
+}
