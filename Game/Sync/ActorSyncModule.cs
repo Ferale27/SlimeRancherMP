@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using HarmonyLib;
 using MonomiPark.SlimeRancher.DataModel;
@@ -16,6 +17,26 @@ namespace SlimeRancherMP.Game.Sync
     /// </summary>
     public sealed class ActorSyncModule
     {
+        private static readonly FieldInfo GameModelNextActorIdField = AccessTools.Field(typeof(GameModel), "nextActorId");
+
+        public static void BumpClientNextActorId()
+        {
+            if (SceneContext.Instance == null || SceneContext.Instance.GameModel == null || GameModelNextActorIdField == null) return;
+            try
+            {
+                object val = GameModelNextActorIdField.GetValue(SceneContext.Instance.GameModel);
+                if (val is long)
+                {
+                    long cur = (long)val;
+                    if (cur < 100000000L)
+                    {
+                        GameModelNextActorIdField.SetValue(SceneContext.Instance.GameModel, cur + 100000000L);
+                    }
+                }
+            }
+            catch { }
+        }
+
         private static readonly MethodInfo InstantiateActorWithIdMethod = AccessTools.Method(
             typeof(GameModel),
             "InstantiateActor",
@@ -65,6 +86,17 @@ namespace SlimeRancherMP.Game.Sync
         private float _nextActorBatchTime;
 
         public int IndexedRemoteActorCount { get { return _remoteActorsByHostId.Count; } }
+
+        private static void TraceLog(string msg)
+        {
+            try
+            {
+                string role = SessionAuthority.IsLocalAuthority ? "Host" : (SessionAuthority.IsClientMode ? "Client" : "Offline");
+                string dir = Path.Combine(BepInEx.Paths.BepInExRootPath, "SRMP_Trace_" + role + ".log");
+                File.AppendAllText(dir, DateTime.Now.ToString("HH:mm:ss.fff ") + msg + Environment.NewLine);
+            }
+            catch { }
+        }
 
         public void Reset()
         {
@@ -424,6 +456,7 @@ namespace SlimeRancherMP.Game.Sync
                         pw.WriteInt64(hostActorId);
                         net.SendReliable(PacketType.ClientDestroyActorRequest, pw.ToArray(), -1);
                     }
+                    TraceLog("NotifyLocalActorDestroyed(Client) hostId=" + hostActorId + " obj=" + actorObj.name);
                 }
             }
         }
@@ -443,7 +476,9 @@ namespace SlimeRancherMP.Game.Sync
                         Quaternion rot = pr.ReadQuaternion();
                         if (instId == SessionIdentity.LocalInstanceId)
                         {
-                            EnsurePuppetActor(hostActorId, ident, reg, pos, rot);
+                            GameObject res = EnsurePuppetActor(hostActorId, ident, reg, pos, rot);
+                            TraceLog(string.Format("Recv ActorSpawned id={0} ident={1} pos={2} spawned={3}",
+                                hostActorId, ident, pos, res != null ? res.name : "NULL"));
                         }
                     }
                     return true;
@@ -543,8 +578,16 @@ namespace SlimeRancherMP.Game.Sync
 
         public GameObject EnsurePuppetActor(long hostActorId, Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot)
         {
-            if (!WorldSyncController.IsInWorld() || GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return null;
-            if (IsPendingDestroyOnClient(hostActorId)) return null;
+            if (!WorldSyncController.IsInWorld() || GameContext.Instance == null || GameContext.Instance.LookupDirector == null)
+            {
+                TraceLog("EnsurePuppetActor SKIP notInWorld id=" + hostActorId);
+                return null;
+            }
+            if (IsPendingDestroyOnClient(hostActorId))
+            {
+                TraceLog("EnsurePuppetActor SKIP pendingDestroy id=" + hostActorId);
+                return null;
+            }
 
             GameObject existing;
             if (_remoteActorsByHostId.TryGetValue(hostActorId, out existing) && existing != null)
@@ -566,11 +609,12 @@ namespace SlimeRancherMP.Game.Sync
                 if (all != null && all.ContainsKey(hostActorId))
                 {
                     GameObject byScan = FindHostActorById(hostActorId);
-                    if (byScan != null)
+                    if (byScan != null && Identifiable.GetId(byScan) == ident)
                     {
                         AttachPuppetComponent(hostActorId, byScan, pos, rot);
                         return byScan;
                     }
+                    // Collision with an unrelated local actor ID on client: spawn fresh without reusing wrong prefab
                     spawned = SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, rot, false);
                 }
                 else if (InstantiateActorWithIdMethod != null)
@@ -587,11 +631,18 @@ namespace SlimeRancherMP.Game.Sync
                 if (spawned != null)
                 {
                     AttachPuppetComponent(hostActorId, spawned, pos, rot);
+                    TraceLog(string.Format("EnsurePuppetActor OK id={0} ident={1} pos={2} active={3}",
+                        hostActorId, ident, spawned.transform.position, spawned.activeInHierarchy));
+                }
+                else
+                {
+                    TraceLog("EnsurePuppetActor NULL id=" + hostActorId + " ident=" + ident);
                 }
                 return spawned;
             }
             catch (Exception ex)
             {
+                TraceLog("EnsurePuppetActor EX id=" + hostActorId + " ex=" + ex.ToString());
                 Plugin.Log.LogWarning("[SRMP] Error instanciando puppet " + ident + " (#" + hostActorId + "): " + ex.Message);
                 return null;
             }
@@ -645,6 +696,7 @@ namespace SlimeRancherMP.Game.Sync
 
         private void DestroyRemoteActor(long hostActorId)
         {
+            TraceLog("Recv ActorDestroyed id=" + hostActorId);
             GameObject go;
             if (_remoteActorsByHostId.TryGetValue(hostActorId, out go))
             {

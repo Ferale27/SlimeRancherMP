@@ -322,6 +322,7 @@ namespace SlimeRancherMP.Game
             if (SessionAuthority.IsClientMode)
             {
                 IsClientWorldReady = true;
+                ActorSyncModule.BumpClientNextActorId();
                 _actors.IndexLoadedClientActors();
                 net.EnsureAllAvatars();
                 _profiles.ApplyPendingProfileIfAny();

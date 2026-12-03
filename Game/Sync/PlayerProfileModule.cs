@@ -121,28 +121,9 @@ namespace SlimeRancherMP.Game.Sync
 
         private static Vector3 GetDefaultRanchSpawnPosition()
         {
-            // Find a main Ranch plot (prefer plot01) so new clients spawn in the Ranch courtyard
-            // rather than on top of the Host if the Host is exploring far away.
-            LandPlotLocation[] plots = Object.FindObjectsOfType<LandPlotLocation>();
-            LandPlotLocation fallback = null;
-            for (int i = 0; i < plots.Length; i++)
-            {
-                LandPlotLocation loc = plots[i];
-                if (loc == null || string.IsNullOrEmpty(loc.id)) continue;
-                if (loc.id == "plot01" || loc.id == "plot02")
-                {
-                    return loc.transform.position + new Vector3(0f, 1.5f, -5.5f);
-                }
-                if (fallback == null) fallback = loc;
-            }
-            if (fallback != null)
-            {
-                return fallback.transform.position + new Vector3(0f, 1.5f, -5.5f);
-            }
-
             if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
             {
-                return SceneContext.Instance.Player.transform.position + Vector3.back * 2.5f;
+                return SceneContext.Instance.Player.transform.position + new Vector3(1.5f, 0.5f, -1.5f);
             }
             return Vector3.zero;
         }
