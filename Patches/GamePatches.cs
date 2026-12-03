@@ -105,11 +105,36 @@ namespace SlimeRancherMP.Patches
             return true;
         }
 
+        [HarmonyPatch(typeof(AutoSaveDirector), "BeginLoad", new Type[] { typeof(string), typeof(string), typeof(Action) })]
+        [HarmonyPrefix]
+        private static void AutoSaveDirector_BeginLoad_Prefix(string gameName)
+        {
+            if (!string.IsNullOrEmpty(gameName) && gameName != WorldSyncController.RemoteGameName)
+            {
+                WorldSyncController.CurrentLocalSaveKey = gameName;
+            }
+        }
+
+        [HarmonyPatch(typeof(AutoSaveDirector), "LoadNewGame")]
+        [HarmonyPrefix]
+        private static void AutoSaveDirector_LoadNewGame_Prefix(string gameName)
+        {
+            if (!string.IsNullOrEmpty(gameName))
+            {
+                WorldSyncController.CurrentLocalSaveKey = gameName;
+            }
+        }
+
         [HarmonyPatch(typeof(AutoSaveDirector), "SaveGame")]
         [HarmonyPrefix]
         private static bool AutoSaveDirector_SaveGame_Prefix()
         {
-            return !IsConnectedClient();
+            if (IsConnectedClient()) return false;
+            if (WorldSyncController.Instance != null && SessionAuthority.IsLocalAuthority)
+            {
+                WorldSyncController.Instance.SaveHostSidecarNow();
+            }
+            return true;
         }
 
         [HarmonyPatch(typeof(AutoSaveDirector), "OnGameLoaded")]

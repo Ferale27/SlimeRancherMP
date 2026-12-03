@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using MonomiPark.SlimeRancher.DataModel;
 using SlimeRancherMP.Core;
 using SlimeRancherMP.Net;
@@ -27,6 +29,8 @@ namespace SlimeRancherMP.Game.Sync
         private PlayerProfileData _pendingLocalProfile;
         private bool _localProfileApplied;
         private float _nextProfilePushTime;
+        private float _nextDiskSaveTime;
+        private bool _dirty;
 
         public bool HasPendingProfile { get { return _pendingLocalProfile != null; } }
 
@@ -36,6 +40,101 @@ namespace SlimeRancherMP.Game.Sync
             _pendingLocalProfile = null;
             _localProfileApplied = false;
             _nextProfilePushTime = 0f;
+            _nextDiskSaveTime = 0f;
+            _dirty = false;
+        }
+
+        public WorldMetadata LoadSidecarForSave(string saveKey)
+        {
+            if (string.IsNullOrEmpty(saveKey)) return null;
+            string path = GetSidecarPath(saveKey);
+            if (!File.Exists(path)) return null;
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (PacketReader pr = new PacketReader(bytes))
+                {
+                    int fmt = pr.ReadInt32();
+                    if (fmt != 1) return null;
+
+                    WorldMetadata meta = new WorldMetadata();
+                    meta.WorldUUID = pr.ReadString();
+                    meta.WorldToken = pr.ReadString();
+                    meta.SaveVersion = pr.ReadInt32();
+                    meta.CloudSyncEnabled = pr.ReadBool();
+
+                    int count = pr.ReadInt32();
+                    _profilesByUuid.Clear();
+                    for (int i = 0; i < count; i++)
+                    {
+                        PlayerProfileData p = ReadProfile(pr);
+                        if (!string.IsNullOrEmpty(p.PlayerUuid))
+                        {
+                            _profilesByUuid[p.PlayerUuid] = p;
+                        }
+                    }
+
+                    Plugin.Log.LogInfo(string.Format("[SRMP] Sidecar cargado ({0}): Mundo {1}, {2} perfiles.",
+                        saveKey, meta.ShortWorldId, _profilesByUuid.Count));
+                    return meta;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[SRMP] Error leyendo sidecar " + saveKey + ": " + ex.Message);
+                return null;
+            }
+        }
+
+        public void SaveSidecarForSave(string saveKey)
+        {
+            if (!SessionAuthority.IsLocalAuthority || string.IsNullOrEmpty(saveKey)) return;
+            WorldMetadata meta = SessionIdentity.CurrentWorld;
+            if (meta == null) return;
+
+            try
+            {
+                string path = GetSidecarPath(saveKey);
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                using (PacketWriter pw = PacketWriter.Rent())
+                {
+                    pw.WriteInt32(1); // format v1
+                    pw.WriteString(meta.WorldUUID ?? string.Empty);
+                    pw.WriteString(meta.WorldToken ?? string.Empty);
+                    pw.WriteInt32(meta.SaveVersion);
+                    pw.WriteBool(meta.CloudSyncEnabled);
+
+                    pw.WriteInt32(_profilesByUuid.Count);
+                    foreach (PlayerProfileData p in _profilesByUuid.Values)
+                    {
+                        WriteProfile(pw, p);
+                    }
+
+                    File.WriteAllBytes(path, pw.ToArray());
+                }
+                _dirty = false;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[SRMP] Error guardando sidecar " + saveKey + ": " + ex.Message);
+            }
+        }
+
+        private static string GetSidecarPath(string saveKey)
+        {
+            char[] invalid = Path.GetInvalidFileNameChars();
+            string safe = saveKey;
+            for (int i = 0; i < invalid.Length; i++)
+            {
+                safe = safe.Replace(invalid[i], '_');
+            }
+            return Path.Combine(Path.Combine(BepInEx.Paths.ConfigPath, "SlimeRancherMP_Worlds"), safe + ".srmp");
         }
 
         public void ApplyPendingProfileIfAny()
@@ -51,6 +150,12 @@ namespace SlimeRancherMP.Game.Sync
 
         public void Tick(float now)
         {
+            if (SessionAuthority.IsLocalAuthority && _dirty && now >= _nextDiskSaveTime)
+            {
+                _nextDiskSaveTime = now + 5.0f;
+                SaveSidecarForSave(WorldSyncController.CurrentLocalSaveKey);
+            }
+
             if (SessionAuthority.IsClientMode && WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady)
             {
                 if (_pendingLocalProfile != null)
@@ -155,6 +260,7 @@ namespace SlimeRancherMP.Game.Sync
             if (SessionAuthority.IsLocalAuthority)
             {
                 _profilesByUuid[profile.PlayerUuid] = profile;
+                _dirty = true;
             }
             else if (profile.PlayerUuid == SessionIdentity.LocalPlayerUuid)
             {

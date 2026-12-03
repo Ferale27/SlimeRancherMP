@@ -94,8 +94,20 @@ namespace SlimeRancherMP.Net
             CurrentPingMs = 0;
 
             string hostName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Host";
-            WorldMetadata meta = WorldMetadata.CreateNew(false);
+            WorldMetadata meta = null;
+            if (WorldSyncController.Instance != null)
+            {
+                meta = WorldSyncController.Instance.LoadHostSidecarForCurrentSave();
+            }
+            if (meta == null)
+            {
+                meta = WorldMetadata.CreateNew(false);
+            }
             SessionAuthority.BeginAsHost(meta, hostName);
+            if (WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.SaveHostSidecarNow();
+            }
 
             StatusMessage = "Host activo (" + meta.ShortWorldId + ") puerto " + port;
             AddSystemChat("Servidor iniciado en puerto " + port + " [Mundo " + meta.ShortWorldId + "].");
@@ -133,6 +145,10 @@ namespace SlimeRancherMP.Net
 
         public void Shutdown()
         {
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.SaveHostSidecarNow();
+            }
             _transport.Stop();
             ClearAllRemotePlayers();
             LocalPlayerId = 0;

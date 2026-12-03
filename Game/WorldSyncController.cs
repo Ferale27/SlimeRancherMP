@@ -27,6 +27,7 @@ namespace SlimeRancherMP.Game
 
         public static bool IsClientExpelling { get; set; }
         public static GameObject LastClientExpelledObj { get; set; }
+        public static string CurrentLocalSaveKey { get; set; }
 
         private readonly ActorSyncModule _actors = new ActorSyncModule();
         private readonly RanchModule _ranch = new RanchModule();
@@ -299,6 +300,19 @@ namespace SlimeRancherMP.Game
                 pw.WriteInt32(zoneId);
                 net.SendUnreliable(PacketType.PlayerTransform, pw.ToArray(), -1);
             }
+        }
+
+        public void SaveHostSidecarNow()
+        {
+            if (SessionAuthority.IsLocalAuthority && !string.IsNullOrEmpty(CurrentLocalSaveKey))
+            {
+                _profiles.SaveSidecarForSave(CurrentLocalSaveKey);
+            }
+        }
+
+        public WorldMetadata LoadHostSidecarForCurrentSave()
+        {
+            return _profiles.LoadSidecarForSave(CurrentLocalSaveKey);
         }
 
         public Vector3 GetInitialSpawnPositionForPeer(string peerUuid)
