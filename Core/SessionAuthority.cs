@@ -23,6 +23,7 @@ namespace SlimeRancherMP.Core
         public static string AuthorityPlayerUuid { get; private set; }
         public static int LocalJoinSeq { get; private set; }
         public static int NextJoinSeq { get; private set; }
+        private static bool _isTransportClient;
 
         static SessionAuthority()
         {
@@ -34,6 +35,7 @@ namespace SlimeRancherMP.Core
             get
             {
                 return IsSessionActive
+                    && !_isTransportClient
                     && !string.IsNullOrEmpty(AuthorityPlayerUuid)
                     && AuthorityPlayerUuid == SessionIdentity.LocalPlayerUuid;
             }
@@ -56,6 +58,7 @@ namespace SlimeRancherMP.Core
         {
             Reset();
             IsSessionActive = true;
+            _isTransportClient = false;
             SessionIdentity.CurrentWorld = worldMeta ?? WorldMetadata.CreateNew(false);
             SessionIdentity.LocalInstanceId = SessionIdentity.WorldInstanceId;
             AuthorityPlayerUuid = SessionIdentity.LocalPlayerUuid;
@@ -69,6 +72,7 @@ namespace SlimeRancherMP.Core
         {
             Reset();
             IsSessionActive = true;
+            _isTransportClient = true;
 
             WorldMetadata meta = new WorldMetadata();
             meta.WorldUUID = worldUuid ?? string.Empty;
@@ -173,6 +177,7 @@ namespace SlimeRancherMP.Core
         public static void Reset()
         {
             IsSessionActive = false;
+            _isTransportClient = false;
             AuthorityPlayerUuid = string.Empty;
             LocalJoinSeq = 0;
             NextJoinSeq = 1;

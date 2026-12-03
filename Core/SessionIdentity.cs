@@ -74,6 +74,14 @@ namespace SlimeRancherMP.Core
             LocalInstanceId = WorldInstanceId;
         }
 
+        public static void SetSessionPlayerUuid(string sessionUuid)
+        {
+            if (!string.IsNullOrEmpty(sessionUuid))
+            {
+                LocalPlayerUuid = sessionUuid;
+            }
+        }
+
         public static string ShortPlayerId
         {
             get

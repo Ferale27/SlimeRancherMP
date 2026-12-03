@@ -362,7 +362,17 @@ namespace SlimeRancherMP.Net
                 return;
             }
 
-            if (string.IsNullOrEmpty(peerUuid)) peerUuid = Guid.NewGuid().ToString("N");
+            if (string.IsNullOrEmpty(peerUuid)
+                || peerUuid == SessionIdentity.LocalPlayerUuid
+                || FindPlayerByUuid(peerUuid) != null)
+            {
+                string oldUuid = peerUuid;
+                peerUuid = Guid.NewGuid().ToString("N");
+                if (!string.IsNullOrEmpty(oldUuid))
+                {
+                    Plugin.Log.LogInfo("[SRMP] PlayerUUID duplicado detectado (mismo PC); asignado UUID de sesion: " + peerUuid.Substring(0, 8));
+                }
+            }
             if (string.IsNullOrEmpty(peerName)) peerName = "Rancher " + peerId;
 
             int joinSeq = SessionAuthority.AllocateJoinSeq();
@@ -393,6 +403,7 @@ namespace SlimeRancherMP.Net
             {
                 pw.WriteInt32(peerId);
                 pw.WriteInt32(joinSeq);
+                pw.WriteString(peerUuid);
                 pw.WriteString(meta.WorldUUID);
                 pw.WriteInt32(meta.SaveVersion);
                 pw.WriteString(SessionAuthority.AuthorityPlayerUuid);
@@ -457,12 +468,18 @@ namespace SlimeRancherMP.Net
             if (_transport.Role != NetworkRole.Client) return;
             LocalPlayerId = pr.ReadInt32();
             int localJoinSeq = pr.ReadInt32();
+            string assignedUuid = pr.ReadString();
             string worldUuid = pr.ReadString();
             int saveVersion = pr.ReadInt32();
             string authorityUuid = pr.ReadString();
             double worldTime = pr.ReadDouble();
             int currency = pr.ReadInt32();
             int count = pr.ReadInt32();
+
+            if (!string.IsNullOrEmpty(assignedUuid) && assignedUuid != SessionIdentity.LocalPlayerUuid)
+            {
+                SessionIdentity.SetSessionPlayerUuid(assignedUuid);
+            }
 
             string localName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
             SessionAuthority.BeginAsClient(worldUuid, saveVersion, authorityUuid, localJoinSeq, localName);
