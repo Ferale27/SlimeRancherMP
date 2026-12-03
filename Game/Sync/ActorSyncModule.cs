@@ -131,6 +131,7 @@ namespace SlimeRancherMP.Game.Sync
             if (puppet == null) puppet = go.AddComponent<PuppetActor>();
             puppet.HostActorId = hostActorId;
             puppet.SetTarget(pos, rot);
+            puppet.SetLocalOwnership(false);
 
             _remoteActorsByHostId[hostActorId] = go;
             _instanceIdToHostId[go.GetInstanceID()] = hostActorId;
@@ -261,7 +262,7 @@ namespace SlimeRancherMP.Game.Sync
         private void SendNearbyActorBatch(NetworkManager net, float now)
         {
             string instanceId = SessionIdentity.LocalInstanceId;
-            FillSortedNearbyActors(net, instanceId, 80f * 80f, 120, _toSendBuffer);
+            FillSortedNearbyActors(net, instanceId, 80f * 80f, 220, _toSendBuffer);
             if (_toSendBuffer.Count == 0) return;
 
             int sendCount = 0;
@@ -669,6 +670,12 @@ namespace SlimeRancherMP.Game.Sync
             if (!WorldSyncController.IsInWorld() || GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return;
             GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
             if (prefab == null) return;
+
+            // Avoid clipping into terrain when client shoots straight down at the floor
+            if (vel.y < -0.5f)
+            {
+                pos += Vector3.up * 0.28f;
+            }
 
             reg = SanitizeRegionSet(reg);
             GameObject spawned = SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, rot, false);

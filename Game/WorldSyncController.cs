@@ -36,6 +36,7 @@ namespace SlimeRancherMP.Game
 
         private float _nextPlayerSendTime;
         private float _nextAvatarCheckTime;
+        private bool _wasInWorld;
         private vp_FPCamera _cachedCamera;
         private WeaponVacuum _cachedVac;
         private GameObject _cachedPlayerObj;
@@ -111,14 +112,37 @@ namespace SlimeRancherMP.Game
             _actors.Reset();
             _progress.Reset();
             _profiles.Reset();
+            _wasInWorld = false;
             SceneRegistry.Invalidate();
         }
 
         private void Update()
         {
             NetworkManager net = NetworkManager.Instance;
-            if (net == null || !SessionAuthority.IsSessionActive) return;
-            if (!IsInWorld()) return;
+            if (net == null || !SessionAuthority.IsSessionActive)
+            {
+                _wasInWorld = false;
+                return;
+            }
+
+            if (!IsInWorld())
+            {
+                if (_wasInWorld && Levels.isSpecial())
+                {
+                    bool isLoading = GameContext.Instance != null
+                        && GameContext.Instance.AutoSaveDirector != null
+                        && GameContext.Instance.AutoSaveDirector.IsLoadingGame();
+                    if (!isLoading)
+                    {
+                        _wasInWorld = false;
+                        net.AddSystemChat("Has salido del mundo; sesion multijugador cerrada.");
+                        net.Shutdown();
+                    }
+                }
+                return;
+            }
+
+            _wasInWorld = true;
 
             // Keep simulation running even if a player opens the Escape pause menu
             if (Time.timeScale != 1f)
@@ -201,7 +225,7 @@ namespace SlimeRancherMP.Game
                 IsClientWorldReady = true;
                 _actors.IndexLoadedClientActors();
                 net.EnsureAllAvatars();
-                _profiles.SendLocalProfileToAuthority();
+                _profiles.ApplyPendingProfileIfAny();
                 net.AddSystemChat("Mundo sincronizado correctamente.");
                 Plugin.Log.LogInfo("[SRMP] Cliente cargo partida remota. Actores indexados: " + _actors.IndexedRemoteActorCount);
             }

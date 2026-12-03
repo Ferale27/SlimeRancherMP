@@ -24,12 +24,22 @@ namespace SlimeRancherMP.Game.Sync
         }
 
         private readonly Dictionary<string, PlayerProfileData> _profilesByUuid = new Dictionary<string, PlayerProfileData>();
+        private PlayerProfileData _pendingLocalProfile;
         private float _nextProfilePushTime;
 
         public void Reset()
         {
             _profilesByUuid.Clear();
+            _pendingLocalProfile = null;
             _nextProfilePushTime = 0f;
+        }
+
+        public void ApplyPendingProfileIfAny()
+        {
+            if (_pendingLocalProfile == null || !WorldSyncController.IsInWorld()) return;
+            PlayerProfileData pending = _pendingLocalProfile;
+            _pendingLocalProfile = null;
+            ApplyLocalProfile(pending);
         }
 
         public void Tick(float now)
@@ -89,7 +99,14 @@ namespace SlimeRancherMP.Game.Sync
             }
             else if (profile.PlayerUuid == SessionIdentity.LocalPlayerUuid)
             {
-                ApplyLocalProfile(profile);
+                if (WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady && WorldSyncController.IsInWorld())
+                {
+                    ApplyLocalProfile(profile);
+                }
+                else
+                {
+                    _pendingLocalProfile = profile;
+                }
             }
             return true;
         }

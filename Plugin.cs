@@ -23,6 +23,7 @@ namespace SlimeRancherMP
         public static ManualLogSource Log { get; private set; }
 
         public ConfigEntry<string> PlayerUuid { get; private set; }
+        public ConfigEntry<string> DevClientUuid { get; private set; }
         public ConfigEntry<string> PlayerName { get; private set; }
         public ConfigEntry<string> DefaultIp { get; private set; }
         public ConfigEntry<int> DefaultPort { get; private set; }
@@ -80,7 +81,32 @@ namespace SlimeRancherMP
                 PlayerUuid.Value = Guid.NewGuid().ToString("N");
                 Config.Save();
             }
-            SessionIdentity.Initialize(PlayerUuid.Value);
+
+            DevClientUuid = Config.Bind("Dev", "DevClientUUID", "", "UUID separado para instancias -srmp-client en el mismo PC.");
+            bool isDevClient = false;
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-srmp-client", StringComparison.OrdinalIgnoreCase))
+                {
+                    isDevClient = true;
+                    break;
+                }
+            }
+
+            if (isDevClient)
+            {
+                if (string.IsNullOrEmpty(DevClientUuid.Value) || DevClientUuid.Value == PlayerUuid.Value)
+                {
+                    DevClientUuid.Value = Guid.NewGuid().ToString("N");
+                    Config.Save();
+                }
+                SessionIdentity.Initialize(DevClientUuid.Value);
+            }
+            else
+            {
+                SessionIdentity.Initialize(PlayerUuid.Value);
+            }
 
             PlayerName = Config.Bind("Player", "PlayerName", "Beatrix", "Nombre visible para otros jugadores.");
             DefaultIp = Config.Bind("Network", "DefaultIp", "127.0.0.1", "IP por defecto al conectar como cliente.");
