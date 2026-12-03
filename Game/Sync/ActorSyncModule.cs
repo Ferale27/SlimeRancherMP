@@ -671,10 +671,28 @@ namespace SlimeRancherMP.Game.Sync
             GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
             if (prefab == null) return;
 
-            // Avoid clipping into terrain when client shoots straight down at the floor
-            if (vel.y < -0.5f)
+            // Ground-floor safety raycast directly on Host: ensure pos is above terrain/plot colliders
+            RaycastHit[] downHits = Physics.RaycastAll(pos + Vector3.up * 1.5f, Vector3.down, 3.0f, ~0, QueryTriggerInteraction.Ignore);
+            float highestGroundY = float.MinValue;
+            for (int i = 0; i < downHits.Length; i++)
             {
-                pos += Vector3.up * 0.28f;
+                Collider col = downHits[i].collider;
+                if (col == null) continue;
+                if (col.GetComponentInParent<Identifiable>() != null) continue;
+                if (col.GetComponentInParent<vp_FPController>() != null) continue;
+                if (downHits[i].point.y > highestGroundY)
+                {
+                    highestGroundY = downHits[i].point.y;
+                }
+            }
+            if (highestGroundY > float.MinValue && pos.y < highestGroundY + 0.35f)
+            {
+                pos.y = highestGroundY + 0.35f;
+                if (vel.y < -3.0f) vel.y = 1.0f;
+            }
+            else if (vel.y < -8.0f)
+            {
+                vel.y = -8.0f;
             }
 
             reg = SanitizeRegionSet(reg);
@@ -687,6 +705,8 @@ namespace SlimeRancherMP.Game.Sync
                     rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
                     rb.velocity = vel;
                 }
+                Plugin.Log.LogInfo(string.Format("[SRMP] ClientSpawn {0} at {1} vel={2} groundY={3}",
+                    ident, pos, vel, highestGroundY > float.MinValue ? highestGroundY.ToString("0.00") : "none"));
             }
         }
 

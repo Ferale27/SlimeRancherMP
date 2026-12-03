@@ -301,6 +301,11 @@ namespace SlimeRancherMP.Game
             }
         }
 
+        public Vector3 GetInitialSpawnPositionForPeer(string peerUuid)
+        {
+            return _profiles.GetSpawnPositionForPeer(peerUuid);
+        }
+
         public void SendInitialWorldToPeer(int peerId, string peerUuid)
         {
             _saves.SendWorldSaveToPeer(peerId, _actors);

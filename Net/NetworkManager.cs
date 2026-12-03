@@ -379,7 +379,11 @@ namespace SlimeRancherMP.Net
 
             int joinSeq = SessionAuthority.AllocateJoinSeq();
             Vector3 spawnPos = Vector3.zero;
-            if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
+            if (WorldSyncController.Instance != null && WorldSyncController.IsInWorld())
+            {
+                spawnPos = WorldSyncController.Instance.GetInitialSpawnPositionForPeer(peerUuid);
+            }
+            else if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
             {
                 spawnPos = SceneContext.Instance.Player.transform.position;
             }

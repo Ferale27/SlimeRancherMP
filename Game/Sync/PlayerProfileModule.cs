@@ -66,6 +66,16 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        public Vector3 GetSpawnPositionForPeer(string playerUuid)
+        {
+            PlayerProfileData profile;
+            if (!string.IsNullOrEmpty(playerUuid) && _profilesByUuid.TryGetValue(playerUuid, out profile) && profile != null && profile.Position != Vector3.zero)
+            {
+                return profile.Position;
+            }
+            return GetDefaultRanchSpawnPosition();
+        }
+
         public void SendSavedProfileToPeerIfExists(int peerId, string playerUuid)
         {
             if (!SessionAuthority.IsLocalAuthority || string.IsNullOrEmpty(playerUuid)) return;
