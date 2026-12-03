@@ -1,12 +1,12 @@
-using SlimeRancherMP.Net;
+using SlimeRancherMP.Core;
 using UnityEngine;
 
 namespace SlimeRancherMP.Game
 {
     /// <summary>
     /// Controls a client-side synced actor (slime, plort, food) in puppet mode.
-    /// Disables local gravity/drift when controlled by the host, and sends
-    /// authoritative position updates while the local client holds vacpack ownership.
+    /// Disables local gravity/drift when controlled by the authority, and sends
+    /// authoritative position updates while the local client holds Vacpack ownership.
     /// </summary>
     public sealed class PuppetActor : MonoBehaviour
     {
@@ -50,8 +50,12 @@ namespace SlimeRancherMP.Game
 
         private void Update()
         {
-            NetworkManager net = NetworkManager.Instance;
-            if (net == null || net.Role != NetworkRole.Client) return;
+            if (!SessionAuthority.IsClientMode)
+            {
+                if (_rb != null && !_rb.useGravity) _rb.useGravity = true;
+                return;
+            }
+
             if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null && GameContext.Instance.AutoSaveDirector.IsLoadingGame())
             {
                 return;

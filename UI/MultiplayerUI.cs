@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using SlimeRancherMP.Core;
+using SlimeRancherMP.Game;
 using SlimeRancherMP.Net;
 using UnityEngine;
 
@@ -32,9 +34,9 @@ namespace SlimeRancherMP.UI
 
             if (!_initializedInputs && Plugin.Instance != null)
             {
-                _ipInput = Plugin.Instance.DefaultIp.Value;
-                _portInput = Plugin.Instance.DefaultPort.Value.ToString();
-                _nameInput = Plugin.Instance.PlayerName.Value;
+                _ipInput = Plugin.Instance.EffectiveIp;
+                _portInput = Plugin.Instance.EffectivePort.ToString();
+                _nameInput = Plugin.Instance.EffectivePlayerName;
                 _initializedInputs = true;
             }
 
@@ -181,6 +183,18 @@ namespace SlimeRancherMP.UI
             Plugin cfg = Plugin.Instance;
 
             GUILayout.Label("Estado: <b>" + net.StatusMessage + "</b>");
+            if (SessionAuthority.IsSessionActive)
+            {
+                string authTag = SessionAuthority.IsLocalAuthority ? "TU (Autoridad)" : SessionAuthority.ShortAuthorityId;
+                GUILayout.Label(string.Format("Mundo: <b>{0}</b> | Instancia: <b>{1}</b> | Autoridad: <b>{2}</b>",
+                    SessionIdentity.CurrentWorld != null ? SessionIdentity.CurrentWorld.ShortWorldId : "--------",
+                    SessionIdentity.LocalInstanceId,
+                    authTag));
+            }
+            else
+            {
+                GUILayout.Label("PlayerUUID: <b>" + SessionIdentity.ShortPlayerId + "</b>");
+            }
             GUILayout.Space(6);
 
             // Profile
@@ -190,7 +204,7 @@ namespace SlimeRancherMP.UI
             if (newName != _nameInput)
             {
                 _nameInput = newName;
-                if (cfg != null)
+                if (cfg != null && string.IsNullOrEmpty(cfg.CliNameOverride))
                 {
                     cfg.PlayerName.Value = _nameInput;
                     cfg.Config.Save();
@@ -230,6 +244,13 @@ namespace SlimeRancherMP.UI
             if (GUILayout.Button("Desconectar", GUILayout.Height(28)))
             {
                 net.Shutdown();
+            }
+            if (net.Role == NetworkRole.Client)
+            {
+                if (GUILayout.Button("Reconectar", GUILayout.Height(28)))
+                {
+                    net.Reconnect();
+                }
             }
             GUI.enabled = true;
             GUILayout.EndHorizontal();
@@ -331,8 +352,14 @@ namespace SlimeRancherMP.UI
         private void SaveConnDefaults(int port)
         {
             if (Plugin.Instance == null) return;
-            Plugin.Instance.DefaultIp.Value = _ipInput.Trim();
-            Plugin.Instance.DefaultPort.Value = port;
+            if (string.IsNullOrEmpty(Plugin.Instance.CliIpOverride))
+            {
+                Plugin.Instance.DefaultIp.Value = _ipInput.Trim();
+            }
+            if (!Plugin.Instance.CliPortOverride.HasValue)
+            {
+                Plugin.Instance.DefaultPort.Value = port;
+            }
             Plugin.Instance.Config.Save();
         }
 
@@ -413,9 +440,6 @@ namespace SlimeRancherMP.UI
             if (GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return;
             if (SceneContext.Instance == null || SceneContext.Instance.GameModel == null || SceneContext.Instance.Player == null) return;
 
-            GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
-            if (prefab == null) return;
-
             Transform pt = SceneContext.Instance.Player.transform;
             Vector3 pos = pt.position + pt.forward * 3.0f + Vector3.up * 1.0f;
             MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId reg = MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId.HOME;
@@ -423,6 +447,15 @@ namespace SlimeRancherMP.UI
             {
                 reg = SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId();
             }
+
+            if (SessionAuthority.IsClientMode && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.RequestHostSpawnActor(ident, reg, pos, Quaternion.identity, Vector3.zero);
+                return;
+            }
+
+            GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
+            if (prefab == null) return;
             SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, Quaternion.identity, false);
         }
 

@@ -4,6 +4,7 @@ using System.IO;
 using HarmonyLib;
 using MonomiPark.SlimeRancher.DataModel;
 using MonomiPark.SlimeRancher.Regions;
+using SlimeRancherMP.Core;
 using SlimeRancherMP.Game;
 using SlimeRancherMP.Net;
 using SlimeRancherMP.UI;
@@ -27,7 +28,7 @@ namespace SlimeRancherMP.Patches
 
         private static bool IsClientSyncingActors()
         {
-            if (NetworkManager.Instance == null || NetworkManager.Instance.Role != NetworkRole.Client) return false;
+            if (!SessionAuthority.IsClientMode) return false;
             if (Plugin.Instance == null || !Plugin.Instance.SyncActors.Value) return false;
             if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null && GameContext.Instance.AutoSaveDirector.IsLoadingGame())
             {
@@ -38,7 +39,19 @@ namespace SlimeRancherMP.Patches
 
         private static bool IsConnectedClient()
         {
-            return NetworkManager.Instance != null && NetworkManager.Instance.Role == NetworkRole.Client;
+            return SessionAuthority.IsClientMode;
+        }
+
+        // --- Prevent local pause from freezing Time.timeScale during MP session ---
+
+        [HarmonyPatch(typeof(TimeDirector), "Pause", new Type[] { typeof(bool), typeof(bool) })]
+        [HarmonyPostfix]
+        private static void TimeDirector_Pause_Postfix()
+        {
+            if (SessionAuthority.IsSessionActive && !Levels.isSpecial())
+            {
+                Time.timeScale = 1f;
+            }
         }
 
         // --- Remote Save Loading & Save Protection on Client ---
@@ -472,8 +485,7 @@ namespace SlimeRancherMP.Patches
             {
                 return false;
             }
-            if (NetworkManager.Instance != null
-                && NetworkManager.Instance.Role == NetworkRole.Host
+            if (SessionAuthority.IsLocalAuthority
                 && WorldSyncController.Instance != null
                 && WorldSyncController.Instance.IsHostActorOwnedByClient(__instance.gameObject))
             {
@@ -545,6 +557,11 @@ namespace SlimeRancherMP.Patches
         [HarmonyPostfix]
         private static void WeaponVacuum_Expel_Postfix(GameObject toExpel)
         {
+            if (!WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyLocalVacExpelled();
+            }
+
             bool wasExpellingAmmo = WorldSyncController.IsClientExpelling;
             GameObject spawnedObj = WorldSyncController.LastClientExpelledObj;
             WorldSyncController.IsClientExpelling = false;

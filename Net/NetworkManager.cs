@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using SlimeRancherMP.Core;
 using SlimeRancherMP.Game;
 using UnityEngine;
 
@@ -8,7 +9,10 @@ namespace SlimeRancherMP.Net
     public sealed class RemotePlayerInfo
     {
         public int PlayerId;
+        public string PlayerUuid;
+        public int JoinSeq;
         public string Name;
+        public string InstanceId;
         public Vector3 Position;
         public float Yaw;
         public float Pitch;
@@ -28,13 +32,13 @@ namespace SlimeRancherMP.Net
 
     /// <summary>
     /// Coordinates session state, player roster, packet routing, ping, and chat.
-    /// Runs on the Unity main thread via Update().
+    /// Decouples transport role from SessionAuthority and persistent PlayerUUID/WorldUUID.
     /// </summary>
     public sealed class NetworkManager : MonoBehaviour
     {
         public static NetworkManager Instance { get; private set; }
 
-        private readonly NetworkTransport _transport = new NetworkTransport();
+        private readonly ITransport _transport = new NetworkTransport();
         private readonly List<TransportEvent> _events = new List<TransportEvent>();
         private readonly Dictionary<int, RemotePlayerInfo> _players = new Dictionary<int, RemotePlayerInfo>();
         private readonly List<ChatEntry> _chatLog = new List<ChatEntry>();
@@ -49,6 +53,8 @@ namespace SlimeRancherMP.Net
         private int _pingSeq;
         private double _pingSentRealtime;
         private bool _handshakeDone;
+        private string _lastHostIp;
+        private int _lastHostPort;
 
         public IEnumerable<RemotePlayerInfo> RemotePlayers { get { return _players.Values; } }
         public int PlayerCount { get { return IsConnectedOrHosting ? (1 + _players.Count) : 0; } }
@@ -85,14 +91,21 @@ namespace SlimeRancherMP.Net
             LocalPlayerId = 1;
             _handshakeDone = true;
             CurrentPingMs = 0;
-            StatusMessage = "Host activo en puerto " + port;
-            AddSystemChat("Servidor iniciado en puerto " + port + ".");
+
+            string hostName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Host";
+            WorldMetadata meta = WorldMetadata.CreateNew(false);
+            SessionAuthority.BeginAsHost(meta, hostName);
+
+            StatusMessage = "Host activo (" + meta.ShortWorldId + ") puerto " + port;
+            AddSystemChat("Servidor iniciado en puerto " + port + " [Mundo " + meta.ShortWorldId + "].");
             return true;
         }
 
         public bool Connect(string ip, int port)
         {
             Shutdown();
+            _lastHostIp = ip;
+            _lastHostPort = port;
             string err;
             StatusMessage = "Conectando a " + ip + ":" + port + "...";
             if (!_transport.ConnectClient(ip, port, out err))
@@ -107,6 +120,16 @@ namespace SlimeRancherMP.Net
             return true;
         }
 
+        public bool Reconnect()
+        {
+            if (string.IsNullOrEmpty(_lastHostIp) || _lastHostPort <= 0)
+            {
+                AddSystemChat("No hay ultima direccion para reconectar.");
+                return false;
+            }
+            return Connect(_lastHostIp, _lastHostPort);
+        }
+
         public void Shutdown()
         {
             _transport.Stop();
@@ -115,10 +138,22 @@ namespace SlimeRancherMP.Net
             _handshakeDone = false;
             CurrentPingMs = 0;
             StatusMessage = "Desconectado";
+            SessionAuthority.Reset();
+            SceneRegistry.Invalidate();
             if (WorldSyncController.Instance != null)
             {
                 WorldSyncController.Instance.ResetSyncState();
             }
+        }
+
+        public RemotePlayerInfo FindPlayerByUuid(string playerUuid)
+        {
+            if (string.IsNullOrEmpty(playerUuid)) return null;
+            foreach (RemotePlayerInfo rp in _players.Values)
+            {
+                if (rp.PlayerUuid == playerUuid) return rp;
+            }
+            return null;
         }
 
         public void SendChat(string text)
@@ -132,7 +167,7 @@ namespace SlimeRancherMP.Net
 
             if (!IsConnectedOrHosting) return;
 
-            using (PacketWriter pw = new PacketWriter())
+            using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(LocalPlayerId);
                 pw.WriteString(sender);
@@ -145,11 +180,23 @@ namespace SlimeRancherMP.Net
         {
             if (_transport.Role == NetworkRole.Host)
             {
-                _transport.Broadcast(type, payload, exceptPeerId);
+                _transport.Broadcast(type, payload, exceptPeerId, true);
             }
             else if (_transport.Role == NetworkRole.Client && _handshakeDone)
             {
-                _transport.SendToServer(type, payload);
+                _transport.SendToServer(type, payload, true);
+            }
+        }
+
+        public void SendUnreliable(PacketType type, byte[] payload, int exceptPeerId)
+        {
+            if (_transport.Role == NetworkRole.Host)
+            {
+                _transport.Broadcast(type, payload, exceptPeerId, false);
+            }
+            else if (_transport.Role == NetworkRole.Client && _handshakeDone)
+            {
+                _transport.SendToServer(type, payload, false);
             }
         }
 
@@ -157,7 +204,7 @@ namespace SlimeRancherMP.Net
         {
             if (_transport.Role == NetworkRole.Host)
             {
-                _transport.SendToPeer(peerId, type, payload);
+                _transport.SendToPeer(peerId, type, payload, true);
             }
         }
 
@@ -176,10 +223,10 @@ namespace SlimeRancherMP.Net
                 _nextPingTime = Time.realtimeSinceStartup + 2.0f;
                 _pingSeq++;
                 _pingSentRealtime = Time.realtimeSinceStartup;
-                using (PacketWriter pw = new PacketWriter())
+                using (PacketWriter pw = PacketWriter.Rent())
                 {
                     pw.WriteInt32(_pingSeq);
-                    _transport.SendToServer(PacketType.Ping, pw.ToArray());
+                    _transport.SendToServer(PacketType.Ping, pw.ToArray(), false);
                 }
             }
         }
@@ -222,11 +269,12 @@ namespace SlimeRancherMP.Net
         private void SendHandshake()
         {
             string name = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
-            using (PacketWriter pw = new PacketWriter())
+            using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(NetPacket.ProtocolVersion);
+                pw.WriteString(SessionIdentity.LocalPlayerUuid);
                 pw.WriteString(name);
-                _transport.SendToServer(PacketType.Handshake, pw.ToArray());
+                _transport.SendToServer(PacketType.Handshake, pw.ToArray(), true);
             }
         }
 
@@ -235,13 +283,18 @@ namespace SlimeRancherMP.Net
             RemotePlayerInfo info;
             if (_players.TryGetValue(peerId, out info))
             {
+                if (WorldSyncController.Instance != null)
+                {
+                    WorldSyncController.Instance.ReleaseOwnershipsForPeer(peerId);
+                }
+                SessionAuthority.UnregisterMemberByPeerId(peerId);
                 AddSystemChat(info.Name + " se desconecto.");
                 RemoveRemotePlayer(peerId);
 
-                using (PacketWriter pw = new PacketWriter())
+                using (PacketWriter pw = PacketWriter.Rent())
                 {
                     pw.WriteInt32(peerId);
-                    _transport.Broadcast(PacketType.PlayerLeft, pw.ToArray(), peerId);
+                    _transport.Broadcast(PacketType.PlayerLeft, pw.ToArray(), peerId, true);
                 }
             }
         }
@@ -257,6 +310,9 @@ namespace SlimeRancherMP.Net
                         break;
                     case PacketType.HandshakeAck:
                         HandleHandshakeAckClient(pr);
+                        break;
+                    case PacketType.HandshakeRejected:
+                        HandleHandshakeRejected(pr);
                         break;
                     case PacketType.PlayerJoined:
                         HandlePlayerJoined(pr);
@@ -276,36 +332,7 @@ namespace SlimeRancherMP.Net
                     case PacketType.Pong:
                         HandlePong(pr);
                         break;
-                    case PacketType.WorldTimeSync:
-                    case PacketType.CurrencySync:
-                    case PacketType.ActorSpawned:
-                    case PacketType.ActorStateBatch:
-                    case PacketType.ActorDestroyed:
-                    case PacketType.PlotReplaced:
-                    case PacketType.PlotUpgraded:
-                    case PacketType.ClientSpawnActorRequest:
-                    case PacketType.ClientDestroyActorRequest:
-                    case PacketType.WorldSnapshot:
-                    case PacketType.ActorClaimOwnership:
-                    case PacketType.ActorReleaseOwnership:
-                    case PacketType.ActorClientUpdate:
-                    case PacketType.WorldSaveData:
-                    case PacketType.KeysSync:
-                    case PacketType.DoorStateSync:
-                    case PacketType.GordoSync:
-                    case PacketType.TreasurePodOpened:
-                    case PacketType.PuzzleSlotFilled:
-                    case PacketType.PlortSold:
-                    case PacketType.MarketSync:
-                    case PacketType.SiloSync:
-                    case PacketType.GadgetPlaced:
-                    case PacketType.GadgetRemoved:
-                    case PacketType.GadgetRotated:
-                    case PacketType.GadgetsInventorySync:
-                    case PacketType.SwitchStateSync:
-                    case PacketType.OasisLiveSync:
-                    case PacketType.FeederSpeedSync:
-                    case PacketType.TimeFastForward:
+                    default:
                         if (WorldSyncController.Instance != null)
                         {
                             WorldSyncController.Instance.HandleWorldPacket(pkt.Type, pkt.SenderPeerId, pr, pkt.Payload);
@@ -319,25 +346,36 @@ namespace SlimeRancherMP.Net
         {
             if (_transport.Role != NetworkRole.Host) return;
             int version = pr.ReadInt32();
+            string peerUuid = pr.ReadString();
             string peerName = pr.ReadString();
+
             if (version != NetPacket.ProtocolVersion)
             {
-                Plugin.Log.LogWarning("[SRMP] Version incompatible de peer " + peerId + ": " + version);
+                string reason = string.Format("Version de protocolo incompatible (cliente v{0}, servidor v{1}).", version, NetPacket.ProtocolVersion);
+                Plugin.Log.LogWarning("[SRMP] " + reason + " Peer #" + peerId);
+                using (PacketWriter pwRej = PacketWriter.Rent())
+                {
+                    pwRej.WriteString(reason);
+                    _transport.SendToPeer(peerId, PacketType.HandshakeRejected, pwRej.ToArray(), true);
+                }
+                _transport.DisconnectPeer(peerId);
                 return;
             }
 
+            if (string.IsNullOrEmpty(peerUuid)) peerUuid = Guid.NewGuid().ToString("N");
             if (string.IsNullOrEmpty(peerName)) peerName = "Rancher " + peerId;
 
+            int joinSeq = SessionAuthority.AllocateJoinSeq();
             Vector3 spawnPos = Vector3.zero;
             if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
             {
                 spawnPos = SceneContext.Instance.Player.transform.position;
             }
 
-            RemotePlayerInfo newPlayer = AddOrUpdateRemotePlayer(peerId, peerName, spawnPos);
+            RemotePlayerInfo newPlayer = AddOrUpdateRemotePlayer(peerId, peerUuid, joinSeq, peerName, SessionIdentity.WorldInstanceId, spawnPos);
+            SessionAuthority.RegisterMember(peerId, peerUuid, newPlayer.Name, joinSeq);
             AddSystemChat(newPlayer.Name + " se unio a la partida.");
 
-            // Send HandshakeAck with assigned ID, host info, current players, and world snapshot basics
             string hostName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Host";
             double worldTime = 0.0;
             int currency = 0;
@@ -349,41 +387,63 @@ namespace SlimeRancherMP.Net
                     currency = SceneContext.Instance.PlayerState.GetCurrency();
             }
 
-            using (PacketWriter pw = new PacketWriter())
+            WorldMetadata meta = SessionIdentity.CurrentWorld ?? new WorldMetadata();
+
+            using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(peerId);
+                pw.WriteInt32(joinSeq);
+                pw.WriteString(meta.WorldUUID);
+                pw.WriteInt32(meta.SaveVersion);
+                pw.WriteString(SessionAuthority.AuthorityPlayerUuid);
                 pw.WriteDouble(worldTime);
                 pw.WriteInt32(currency);
-                pw.WriteInt32(1 + _players.Count - 1); // Host + other remote players
+
+                int otherCount = 1; // Local authority
+                foreach (RemotePlayerInfo other in _players.Values)
+                {
+                    if (other.PlayerId != peerId) otherCount++;
+                }
+                pw.WriteInt32(otherCount);
+
+                // Local authority entry
                 pw.WriteInt32(LocalPlayerId);
+                pw.WriteString(SessionIdentity.LocalPlayerUuid);
+                pw.WriteInt32(SessionAuthority.LocalJoinSeq);
                 pw.WriteString(hostName);
+                pw.WriteString(SessionIdentity.LocalInstanceId);
                 pw.WriteVector3(spawnPos);
 
                 foreach (RemotePlayerInfo other in _players.Values)
                 {
                     if (other.PlayerId == peerId) continue;
                     pw.WriteInt32(other.PlayerId);
+                    pw.WriteString(other.PlayerUuid ?? string.Empty);
+                    pw.WriteInt32(other.JoinSeq);
                     pw.WriteString(other.Name);
+                    pw.WriteString(SessionIdentity.NormalizeInstanceId(other.InstanceId));
                     pw.WriteVector3(other.Position);
                 }
 
-                _transport.SendToPeer(peerId, PacketType.HandshakeAck, pw.ToArray());
+                _transport.SendToPeer(peerId, PacketType.HandshakeAck, pw.ToArray(), true);
             }
 
-            // Notify existing clients about new peer
-            using (PacketWriter pwJoin = new PacketWriter())
+            using (PacketWriter pwJoin = PacketWriter.Rent())
             {
                 pwJoin.WriteInt32(peerId);
-                pwJoin.WriteString(peerName);
+                pwJoin.WriteString(peerUuid);
+                pwJoin.WriteInt32(joinSeq);
+                pwJoin.WriteString(newPlayer.Name);
+                pwJoin.WriteString(newPlayer.InstanceId);
                 pwJoin.WriteVector3(spawnPos);
-                _transport.Broadcast(PacketType.PlayerJoined, pwJoin.ToArray(), peerId);
+                _transport.Broadcast(PacketType.PlayerJoined, pwJoin.ToArray(), peerId, true);
             }
 
             if (WorldSyncController.Instance != null)
             {
                 if (WorldSyncController.IsInWorld())
                 {
-                    WorldSyncController.Instance.SendWorldSaveToPeer(peerId);
+                    WorldSyncController.Instance.SendInitialWorldToPeer(peerId, peerUuid);
                 }
                 else
                 {
@@ -396,21 +456,32 @@ namespace SlimeRancherMP.Net
         {
             if (_transport.Role != NetworkRole.Client) return;
             LocalPlayerId = pr.ReadInt32();
+            int localJoinSeq = pr.ReadInt32();
+            string worldUuid = pr.ReadString();
+            int saveVersion = pr.ReadInt32();
+            string authorityUuid = pr.ReadString();
             double worldTime = pr.ReadDouble();
             int currency = pr.ReadInt32();
             int count = pr.ReadInt32();
 
+            string localName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
+            SessionAuthority.BeginAsClient(worldUuid, saveVersion, authorityUuid, localJoinSeq, localName);
+
             for (int i = 0; i < count; i++)
             {
                 int id = pr.ReadInt32();
+                string uuid = pr.ReadString();
+                int joinSeq = pr.ReadInt32();
                 string name = pr.ReadString();
+                string instId = pr.ReadString();
                 Vector3 pos = pr.ReadVector3();
-                AddOrUpdateRemotePlayer(id, name, pos);
+                AddOrUpdateRemotePlayer(id, uuid, joinSeq, name, instId, pos);
+                SessionAuthority.RegisterMember(id, uuid, name, joinSeq);
             }
 
             _handshakeDone = true;
-            StatusMessage = "Conectado (ID #" + LocalPlayerId + ")";
-            AddSystemChat("Conectado al host como #" + LocalPlayerId + ".");
+            StatusMessage = "Conectado (#" + LocalPlayerId + " | Mundo " + SessionIdentity.CurrentWorld.ShortWorldId + ")";
+            AddSystemChat("Conectado como #" + LocalPlayerId + " (Mundo " + SessionIdentity.CurrentWorld.ShortWorldId + ").");
 
             if (WorldSyncController.Instance != null)
             {
@@ -418,13 +489,25 @@ namespace SlimeRancherMP.Net
             }
         }
 
+        private void HandleHandshakeRejected(PacketReader pr)
+        {
+            string reason = pr.ReadString();
+            AddSystemChat("Conexion rechazada: " + reason);
+            Plugin.Log.LogWarning("[SRMP] Handshake rechazado: " + reason);
+            Shutdown();
+        }
+
         private void HandlePlayerJoined(PacketReader pr)
         {
             int id = pr.ReadInt32();
+            string uuid = pr.ReadString();
+            int joinSeq = pr.ReadInt32();
             string name = pr.ReadString();
+            string instId = pr.ReadString();
             Vector3 pos = pr.ReadVector3();
-            if (id == LocalPlayerId) return;
-            AddOrUpdateRemotePlayer(id, name, pos);
+            if (id == LocalPlayerId || uuid == SessionIdentity.LocalPlayerUuid) return;
+            AddOrUpdateRemotePlayer(id, uuid, joinSeq, name, instId, pos);
+            SessionAuthority.RegisterMember(id, uuid, name, joinSeq);
             AddSystemChat(name + " se unio.");
         }
 
@@ -434,6 +517,7 @@ namespace SlimeRancherMP.Net
             RemotePlayerInfo info;
             if (_players.TryGetValue(id, out info))
             {
+                SessionAuthority.UnregisterMemberByPeerId(id);
                 AddSystemChat(info.Name + " salio.");
                 RemoveRemotePlayer(id);
             }
@@ -442,6 +526,7 @@ namespace SlimeRancherMP.Net
         private void HandlePlayerTransform(int senderPeerId, PacketReader pr, byte[] rawPayload)
         {
             int playerId = pr.ReadInt32();
+            string instanceId = SessionIdentity.NormalizeInstanceId(pr.ReadString());
             Vector3 pos = pr.ReadVector3();
             float yaw = pr.ReadSingle();
             float pitch = pr.ReadSingle();
@@ -450,7 +535,8 @@ namespace SlimeRancherMP.Net
 
             if (playerId == LocalPlayerId) return;
 
-            RemotePlayerInfo info = AddOrUpdateRemotePlayer(playerId, null, pos);
+            RemotePlayerInfo info = AddOrUpdateRemotePlayer(playerId, null, 0, null, instanceId, pos);
+            info.InstanceId = instanceId;
             info.Position = pos;
             info.Yaw = yaw;
             info.Pitch = pitch;
@@ -459,12 +545,20 @@ namespace SlimeRancherMP.Net
 
             if (info.Avatar != null)
             {
-                info.Avatar.ApplySnapshot(pos, yaw, pitch, vacActive);
+                bool sameInstance = info.InstanceId == SessionIdentity.LocalInstanceId;
+                if (info.Avatar.gameObject.activeSelf != sameInstance)
+                {
+                    info.Avatar.gameObject.SetActive(sameInstance);
+                }
+                if (sameInstance)
+                {
+                    info.Avatar.ApplySnapshot(pos, yaw, pitch, vacActive);
+                }
             }
 
             if (_transport.Role == NetworkRole.Host)
             {
-                _transport.Broadcast(PacketType.PlayerTransform, rawPayload, senderPeerId);
+                _transport.Broadcast(PacketType.PlayerTransform, rawPayload, senderPeerId, false);
             }
         }
 
@@ -481,7 +575,7 @@ namespace SlimeRancherMP.Net
 
             if (_transport.Role == NetworkRole.Host)
             {
-                _transport.Broadcast(PacketType.ChatMessage, rawPayload, senderPeerId);
+                _transport.Broadcast(PacketType.ChatMessage, rawPayload, senderPeerId, true);
             }
         }
 
@@ -490,10 +584,10 @@ namespace SlimeRancherMP.Net
             int seq = pr.ReadInt32();
             if (_transport.Role == NetworkRole.Host)
             {
-                using (PacketWriter pw = new PacketWriter())
+                using (PacketWriter pw = PacketWriter.Rent())
                 {
                     pw.WriteInt32(seq);
-                    _transport.SendToPeer(senderPeerId, PacketType.Pong, pw.ToArray());
+                    _transport.SendToPeer(senderPeerId, PacketType.Pong, pw.ToArray(), false);
                 }
             }
         }
@@ -508,7 +602,7 @@ namespace SlimeRancherMP.Net
             }
         }
 
-        private RemotePlayerInfo AddOrUpdateRemotePlayer(int playerId, string name, Vector3 pos)
+        private RemotePlayerInfo AddOrUpdateRemotePlayer(int playerId, string uuid, int joinSeq, string name, string instanceId, Vector3 pos)
         {
             RemotePlayerInfo info;
             if (!_players.TryGetValue(playerId, out info))
@@ -516,14 +610,20 @@ namespace SlimeRancherMP.Net
                 info = new RemotePlayerInfo
                 {
                     PlayerId = playerId,
+                    PlayerUuid = uuid ?? string.Empty,
+                    JoinSeq = joinSeq,
                     Name = string.IsNullOrEmpty(name) ? ("Rancher " + playerId) : name,
+                    InstanceId = SessionIdentity.NormalizeInstanceId(instanceId),
                     Position = pos
                 };
                 _players[playerId] = info;
             }
-            else if (!string.IsNullOrEmpty(name))
+            else
             {
-                info.Name = name;
+                if (!string.IsNullOrEmpty(uuid)) info.PlayerUuid = uuid;
+                if (joinSeq > 0) info.JoinSeq = joinSeq;
+                if (!string.IsNullOrEmpty(name)) info.Name = name;
+                if (!string.IsNullOrEmpty(instanceId)) info.InstanceId = instanceId;
             }
 
             EnsureAvatar(info);
@@ -552,6 +652,12 @@ namespace SlimeRancherMP.Net
             else
             {
                 info.Avatar.SetName(info.Name);
+            }
+
+            bool sameInstance = SessionIdentity.NormalizeInstanceId(info.InstanceId) == SessionIdentity.LocalInstanceId;
+            if (info.Avatar != null && info.Avatar.gameObject.activeSelf != sameInstance)
+            {
+                info.Avatar.gameObject.SetActive(sameInstance);
             }
         }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using UnityEngine;
@@ -7,7 +8,7 @@ namespace SlimeRancherMP.Net
 {
     public sealed class NetPacket
     {
-        public const int ProtocolVersion = 2;
+        public const int ProtocolVersion = 3;
         public const int MaxPacketBytes = 16 * 1024 * 1024; // 16 MB guard for full WorldSaveData
 
         public PacketType Type;
@@ -23,28 +24,72 @@ namespace SlimeRancherMP.Net
 
         public static byte[] Frame(PacketType type, byte[] payload)
         {
-            int bodyLen = 1 + (payload != null ? payload.Length : 0);
+            int payloadLen = payload != null ? payload.Length : 0;
+            return Frame(type, payload, payloadLen);
+        }
+
+        public static byte[] Frame(PacketType type, byte[] payload, int payloadLen)
+        {
+            int bodyLen = 1 + payloadLen;
             byte[] framed = new byte[4 + bodyLen];
-            byte[] lenBytes = BitConverter.GetBytes(bodyLen);
-            Buffer.BlockCopy(lenBytes, 0, framed, 0, 4);
+            framed[0] = (byte)(bodyLen & 0xFF);
+            framed[1] = (byte)((bodyLen >> 8) & 0xFF);
+            framed[2] = (byte)((bodyLen >> 16) & 0xFF);
+            framed[3] = (byte)((bodyLen >> 24) & 0xFF);
             framed[4] = (byte)type;
-            if (payload != null && payload.Length > 0)
+            if (payload != null && payloadLen > 0)
             {
-                Buffer.BlockCopy(payload, 0, framed, 5, payload.Length);
+                Buffer.BlockCopy(payload, 0, framed, 5, payloadLen);
             }
             return framed;
         }
     }
 
+    /// <summary>
+    /// Pooled binary writer for network packets to reduce GC allocations on 15-20 Hz updates.
+    /// Use with 'using (PacketWriter pw = PacketWriter.Rent())' or 'new PacketWriter()'.
+    /// </summary>
     public sealed class PacketWriter : IDisposable
     {
+        private static readonly Stack<PacketWriter> _pool = new Stack<PacketWriter>(16);
+        private static readonly object _poolLock = new object();
+
         private readonly MemoryStream _ms;
         private readonly BinaryWriter _bw;
+        private readonly byte[] _stringScratch = new byte[512];
+        private bool _pooled;
 
         public PacketWriter()
         {
-            _ms = new MemoryStream(128);
+            _ms = new MemoryStream(256);
             _bw = new BinaryWriter(_ms, Encoding.UTF8);
+            _pooled = false;
+        }
+
+        public static PacketWriter Rent()
+        {
+            PacketWriter pw = null;
+            lock (_poolLock)
+            {
+                if (_pool.Count > 0)
+                {
+                    pw = _pool.Pop();
+                }
+            }
+            if (pw == null)
+            {
+                pw = new PacketWriter();
+            }
+            pw.Reset();
+            pw._pooled = true;
+            return pw;
+        }
+
+        public void Reset()
+        {
+            _bw.Flush();
+            _ms.Position = 0;
+            _ms.SetLength(0);
         }
 
         public void WriteByte(byte v) { _bw.Write(v); }
@@ -56,12 +101,26 @@ namespace SlimeRancherMP.Net
 
         public void WriteString(string v)
         {
-            if (v == null) v = string.Empty;
-            byte[] bytes = Encoding.UTF8.GetBytes(v);
-            _bw.Write((ushort)Math.Min(bytes.Length, ushort.MaxValue));
-            if (bytes.Length > 0)
+            if (string.IsNullOrEmpty(v))
             {
-                _bw.Write(bytes, 0, Math.Min(bytes.Length, ushort.MaxValue));
+                _bw.Write((ushort)0);
+                return;
+            }
+
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(v.Length);
+            if (maxBytes <= _stringScratch.Length)
+            {
+                int count = Encoding.UTF8.GetBytes(v, 0, v.Length, _stringScratch, 0);
+                ushort clamped = (ushort)Math.Min(count, ushort.MaxValue);
+                _bw.Write(clamped);
+                if (clamped > 0) _bw.Write(_stringScratch, 0, clamped);
+            }
+            else
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(v);
+                ushort clamped = (ushort)Math.Min(bytes.Length, ushort.MaxValue);
+                _bw.Write(clamped);
+                if (clamped > 0) _bw.Write(bytes, 0, clamped);
             }
         }
 
@@ -90,11 +149,32 @@ namespace SlimeRancherMP.Net
         public byte[] ToArray()
         {
             _bw.Flush();
-            return _ms.ToArray();
+            int len = (int)_ms.Length;
+            byte[] result = new byte[len];
+            if (len > 0)
+            {
+                Buffer.BlockCopy(_ms.GetBuffer(), 0, result, 0, len);
+            }
+            return result;
         }
 
         public void Dispose()
         {
+            if (_pooled)
+            {
+                _pooled = false;
+                if (_ms.Capacity <= 65536)
+                {
+                    lock (_poolLock)
+                    {
+                        if (_pool.Count < 32)
+                        {
+                            _pool.Push(this);
+                            return;
+                        }
+                    }
+                }
+            }
             _bw.Close();
             _ms.Dispose();
         }
@@ -107,7 +187,7 @@ namespace SlimeRancherMP.Net
 
         public PacketReader(byte[] data)
         {
-            _ms = new MemoryStream(data ?? new byte[0]);
+            _ms = new MemoryStream(data ?? new byte[0], false);
             _br = new BinaryReader(_ms, Encoding.UTF8);
         }
 

@@ -1,8 +1,8 @@
-# SlimeRancherMP (v0.2.0)
+# SlimeRancherMP (v0.3.0)
 
-Mod cooperativo TCP **Host-authoritative** para **Slime Rancher** (Steam) usando **BepInEx 5.4** y **HarmonyX**.
+Mod cooperativo **desacoplado de Steam** con arquitectura preparada para migración de host, guardado compartido y ranchos instanciados para **Slime Rancher 1** usando **BepInEx 5.4** y **HarmonyX**.
 
-El **Host** ejecuta la simulación real del mundo y comparte su partida en memoria al **Cliente** al conectarse (sin tocar las partidas guardadas locales del Cliente). El **Cliente** entra directamente en modo espejo/marioneta (`PuppetActor` + bloqueo de simulación local).
+La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cada jugador/mundo cuenta con identificadores persistentes (`PlayerUUID`, `WorldUUID`, `InstanceId`). El **Cliente** carga la partida en memoria sin tocar sus archivos locales y conserva su inventario/mejoras personales por `PlayerUUID`.
 
 ---
 

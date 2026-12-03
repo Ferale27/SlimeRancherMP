@@ -39,6 +39,9 @@ namespace SlimeRancherMP.Net
         SwitchStateSync = 35,
         OasisLiveSync = 36,
         FeederSpeedSync = 37,
-        TimeFastForward = 38
+        TimeFastForward = 38,
+        HandshakeRejected = 39,
+        PlayerProfileSync = 40,
+        InstanceChanged = 41
     }
 }

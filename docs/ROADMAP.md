@@ -21,23 +21,18 @@
   - Interruptores del mundo (`WorldStateMasterSwitch.SetStateForAll`) y Oasis (`Oasis.SetLive`).
   - Comedero y colector de corrales (`SlimeFeeder.SetFeederSpeed`, bloqueo en Cliente de `ProcessFeedOperation` y `PlortCollector.StartCollection`) y avance de tiempo al dormir (`TimeDirector.FastForwardTo`).
 
-### Hallazgos de pruebas en vivo (v0.2.0)
-- TPs de QA, avance de tiempo (`+6h`) y bloqueo de spawn directo en Cliente funcionan según lo esperado.
-- **Pendiente de corregir**:
-  - `CurrencySync`: `PlayerModel.SetCurrency` sincroniza el saldo pero no dispara la animación `+N` en el HUD del otro jugador (aplicar delta vía `AddCurrency`/`SpendCurrency`).
-  - **Pausa local (`Esc`)**: actualmente congela `Time.timeScale = 0` solo en quien pausa; en sesión multijugador debe bloquearse la congelación de `Time.timeScale`.
+### Hallazgos de pruebas en vivo (v0.2.0) — Resueltos en v0.3.0
+- `CurrencySync`: ahora aplica delta con `PlayerState.AddCurrency(..., CoinsType.NORM)` / `SpendCurrency` para disparar la animación `+N` en el HUD.
+- Pausa local (`Esc`): parcheado `TimeDirector.Pause` + guardia en `WorldSyncController.Update` para mantener `Time.timeScale = 1f` en multijugador.
+- Botón QA de spawn en Cliente: ahora solicita el spawn a la Autoridad vía `RequestHostSpawnActor`.
 
----
-
-## Plan de Versiones y Próximos Pasos
-
-- **v0.3.0 (`ProtocolVersion = 3`) — Refactor de Cimientos ("La partida no es de nadie")**
-  - Identidad persistente y autoridad desacoplada: `PlayerUUID`, `WorldUUID`, `WorldToken`, `SessionAuthority` (`IsLocalAuthority`, orden determinista `JoinSeq`).
-  - Unificación de `ActorId` autoritativo en `GameModel.InstantiateActor(long actorId, ...)` en Cliente para habilitar migración de host.
-  - Etiquetado de `InstanceId` (`"World"` vs `PlayerUUID`) en paquetes y filtro espacial/avatares por instancia.
-  - Separación de `PlayerProfile` (Vacpack/mejoras por `PlayerUUID`) frente al `SavedGame` del mundo.
-  - `ITransport` + pooling de `PacketWriter`/`PacketReader` (cero GC en 15-20 Hz) + integración base de **LiteNetLib** (UDP + código de sala / NAT punchthrough / relay).
-  - Registro de escena `SceneRegistry` (eliminar `FindObjectsOfType` en runtime), trocear `WorldSyncController.cs` en módulos y bloquear `Time.timeScale = 0` en pausa MP.
+- **v0.3.0 (`ProtocolVersion = 3`) — Refactor de Cimientos ("La partida no es de nadie") [COMPLETADO]**
+  - `Core/SessionIdentity.cs` y `Core/SessionAuthority.cs`: `PlayerUUID` persistente en config, `WorldMetadata` (`WorldUUID`, `WorldToken`, `SaveVersion`), autoridad desacoplada y lista determinista por `JoinSeq`.
+  - `Core/SceneRegistry.cs`: caché por `(InstanceId, Id)` eliminando `FindObjectsOfType` en runtime.
+  - `Net/ITransport.cs`, `Net/PacketPool` (`PacketWriter.Rent()`), `HandshakeRejected`, `InstanceId` en `PlayerTransform`/actores/rancho.
+  - `Game/Sync/*`: división de `WorldSyncController.cs` en `ActorSyncModule`, `RanchModule`, `WorldProgressModule`, `SaveSyncModule` (GZip en `ThreadPool`) y `PlayerProfileModule` (Vacpack/mejoras por `PlayerUUID`).
+  - `ActorId` unificados en Cliente mediante `GameModel.InstantiateActor(long, ...)`.
+  - **Pendiente de capa de red avanzada para v0.3.x / v0.4.0**: implementar `LiteNetLibTransport : ITransport` (UDP + código de sala / NAT punchthrough / relay).
 - **v0.4.0 (`ProtocolVersion = 4`) — Capa 2: Persistencia y Continuidad**
   - Replicación P2P periódica del `.sav` con `SaveVersion` incremental en hilo secundario.
   - Migración de Host en caliente sin recargar escena.

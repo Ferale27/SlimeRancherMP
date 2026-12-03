@@ -4,8 +4,10 @@ $gameDir = "C:\Program Files (x86)\Steam\steamapps\common\Slime Rancher"
 $managedDir = "$gameDir\SlimeRancher_Data\Managed"
 $bepCore = "$gameDir\BepInEx\core"
 $pluginsDir = "$gameDir\BepInEx\plugins"
+$scriptsDir = "$gameDir\BepInEx\scripts"
 $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $outDll = "$srcDir\SlimeRancherMP.dll"
+$outPdb = "$srcDir\SlimeRancherMP.pdb"
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 if (-not (Test-Path $pluginsDir)) {
@@ -31,11 +33,25 @@ $refs = @(
 $refArgs = $refs | ForEach-Object { "/r:$_" }
 $csFiles = Get-ChildItem $srcDir -Recurse -Filter *.cs | Select-Object -ExpandProperty FullName
 
-& $csc /target:library /optimize+ /nologo /out:$outDll $refArgs $csFiles
+& $csc /target:library /optimize+ /debug:pdbonly /nologo /out:$outDll $refArgs $csFiles
 
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"
 }
 
-Copy-Item $outDll "$pluginsDir\SlimeRancherMP.dll" -Force
-Write-Output "Build & deploy succeeded: $pluginsDir\SlimeRancherMP.dll"
+if (Test-Path "$pluginsDir\ScriptEngine.dll") {
+    if (-not (Test-Path $scriptsDir)) {
+        New-Item -ItemType Directory -Path $scriptsDir -Force | Out-Null
+    }
+    if (Test-Path "$pluginsDir\SlimeRancherMP.dll") {
+        Remove-Item "$pluginsDir\SlimeRancherMP.dll" -Force
+    }
+    Copy-Item $outDll "$scriptsDir\SlimeRancherMP.dll" -Force
+    if (Test-Path $outPdb) {
+        Copy-Item $outPdb "$scriptsDir\SlimeRancherMP.pdb" -Force
+    }
+    Write-Output "Build & hot-reload deploy succeeded: $scriptsDir\SlimeRancherMP.dll (pulsa F6 en el juego para recargar)"
+} else {
+    Copy-Item $outDll "$pluginsDir\SlimeRancherMP.dll" -Force
+    Write-Output "Build & deploy succeeded: $pluginsDir\SlimeRancherMP.dll"
+}

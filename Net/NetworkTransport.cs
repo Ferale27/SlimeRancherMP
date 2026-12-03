@@ -7,36 +7,11 @@ using System.Threading;
 
 namespace SlimeRancherMP.Net
 {
-    public enum NetworkRole
-    {
-        Offline = 0,
-        Host = 1,
-        Client = 2
-    }
-
-    public struct TransportEvent
-    {
-        public enum EventKind
-        {
-            PeerConnected,
-            PeerDisconnected,
-            PacketReceived,
-            ClientConnected,
-            ClientDisconnected,
-            Error
-        }
-
-        public EventKind Kind;
-        public int PeerId;
-        public NetPacket Packet;
-        public string Message;
-    }
-
     /// <summary>
-    /// Thread-safe TCP length-prefixed transport for Host and Client modes.
+    /// Thread-safe TCP length-prefixed ITransport for Host and Client modes (LAN / direct IP).
     /// Background threads push events into a synchronized queue drained on Unity's Update thread.
     /// </summary>
-    public sealed class NetworkTransport
+    public sealed class NetworkTransport : ITransport
     {
         private sealed class PeerConnection
         {
@@ -52,6 +27,7 @@ namespace SlimeRancherMP.Net
 
         private readonly object _peersLock = new object();
         private readonly Dictionary<int, PeerConnection> _peers = new Dictionary<int, PeerConnection>();
+        private readonly List<PeerConnection> _broadcastSnapshot = new List<PeerConnection>(8);
         private int _nextPeerId = 1;
 
         private TcpListener _listener;
@@ -60,8 +36,9 @@ namespace SlimeRancherMP.Net
         private PeerConnection _clientConn;
         private Thread _clientReadThread;
 
+        private volatile bool _isRunning;
         public NetworkRole Role { get; private set; }
-        public volatile bool IsRunning;
+        public bool IsRunning { get { return _isRunning; } }
 
         public bool StartHost(int port, out string error)
         {
@@ -72,7 +49,7 @@ namespace SlimeRancherMP.Net
                 _listener = new TcpListener(IPAddress.Any, port);
                 _listener.Start();
                 Role = NetworkRole.Host;
-                IsRunning = true;
+                _isRunning = true;
 
                 _acceptThread = new Thread(AcceptLoop);
                 _acceptThread.IsBackground = true;
@@ -114,7 +91,7 @@ namespace SlimeRancherMP.Net
                 };
 
                 Role = NetworkRole.Client;
-                IsRunning = true;
+                _isRunning = true;
 
                 EnqueueEvent(new TransportEvent
                 {
@@ -138,7 +115,7 @@ namespace SlimeRancherMP.Net
 
         public void Stop()
         {
-            IsRunning = false;
+            _isRunning = false;
             NetworkRole prevRole = Role;
             Role = NetworkRole.Offline;
 
@@ -172,15 +149,15 @@ namespace SlimeRancherMP.Net
             }
         }
 
-        public void SendToServer(PacketType type, byte[] payload)
+        public void SendToServer(PacketType type, byte[] payload, bool reliable)
         {
-            if (!IsRunning || Role != NetworkRole.Client || _clientConn == null) return;
+            if (!_isRunning || Role != NetworkRole.Client || _clientConn == null) return;
             SendRaw(_clientConn, NetPacket.Frame(type, payload), false);
         }
 
-        public void SendToPeer(int peerId, PacketType type, byte[] payload)
+        public void SendToPeer(int peerId, PacketType type, byte[] payload, bool reliable)
         {
-            if (!IsRunning || Role != NetworkRole.Host) return;
+            if (!_isRunning || Role != NetworkRole.Host) return;
             PeerConnection peer;
             lock (_peersLock)
             {
@@ -189,22 +166,33 @@ namespace SlimeRancherMP.Net
             SendRaw(peer, NetPacket.Frame(type, payload), true);
         }
 
-        public void Broadcast(PacketType type, byte[] payload, int exceptPeerId)
+        public void Broadcast(PacketType type, byte[] payload, int exceptPeerId, bool reliable)
         {
-            if (!IsRunning || Role != NetworkRole.Host) return;
+            if (!_isRunning || Role != NetworkRole.Host) return;
             byte[] framed = NetPacket.Frame(type, payload);
-            List<PeerConnection> snapshot = new List<PeerConnection>();
+            _broadcastSnapshot.Clear();
             lock (_peersLock)
             {
                 foreach (PeerConnection p in _peers.Values)
                 {
-                    if (p.PeerId != exceptPeerId) snapshot.Add(p);
+                    if (p.PeerId != exceptPeerId) _broadcastSnapshot.Add(p);
                 }
             }
-            for (int i = 0; i < snapshot.Count; i++)
+            for (int i = 0; i < _broadcastSnapshot.Count; i++)
             {
-                SendRaw(snapshot[i], framed, true);
+                SendRaw(_broadcastSnapshot[i], framed, true);
             }
+            _broadcastSnapshot.Clear();
+        }
+
+        public void DisconnectPeer(int peerId)
+        {
+            PeerConnection peer;
+            lock (_peersLock)
+            {
+                if (!_peers.TryGetValue(peerId, out peer)) return;
+            }
+            HandleDisconnect(peer, true);
         }
 
         public void DrainEvents(List<TransportEvent> output)
@@ -221,7 +209,7 @@ namespace SlimeRancherMP.Net
 
         private void AcceptLoop()
         {
-            while (IsRunning && _listener != null)
+            while (_isRunning && _listener != null)
             {
                 try
                 {
@@ -254,7 +242,7 @@ namespace SlimeRancherMP.Net
                 }
                 catch (SocketException)
                 {
-                    if (!IsRunning) break;
+                    if (!_isRunning) break;
                 }
                 catch (ObjectDisposedException)
                 {
@@ -262,7 +250,7 @@ namespace SlimeRancherMP.Net
                 }
                 catch (Exception ex)
                 {
-                    if (IsRunning)
+                    if (_isRunning)
                     {
                         EnqueueEvent(new TransportEvent
                         {
@@ -279,7 +267,7 @@ namespace SlimeRancherMP.Net
             byte[] lenBuf = new byte[4];
             try
             {
-                while (IsRunning && !conn.Closed)
+                while (_isRunning && !conn.Closed)
                 {
                     if (!ReadExact(conn.Stream, lenBuf, 4)) break;
                     int bodyLen = BitConverter.ToInt32(lenBuf, 0);
@@ -316,7 +304,7 @@ namespace SlimeRancherMP.Net
             catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
-                if (IsRunning && !conn.Closed)
+                if (_isRunning && !conn.Closed)
                 {
                     EnqueueEvent(new TransportEvent
                     {
@@ -372,7 +360,7 @@ namespace SlimeRancherMP.Net
                 {
                     _peers.Remove(conn.PeerId);
                 }
-                if (IsRunning)
+                if (_isRunning)
                 {
                     EnqueueEvent(new TransportEvent
                     {
@@ -383,9 +371,9 @@ namespace SlimeRancherMP.Net
             }
             else
             {
-                if (IsRunning)
+                if (_isRunning)
                 {
-                    IsRunning = false;
+                    _isRunning = false;
                     Role = NetworkRole.Offline;
                     EnqueueEvent(new TransportEvent
                     {

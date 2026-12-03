@@ -1,0 +1,91 @@
+using System;
+
+namespace SlimeRancherMP.Core
+{
+    /// <summary>
+    /// Persistent world metadata decoupled from whichever peer currently hosts.
+    /// </summary>
+    public sealed class WorldMetadata
+    {
+        public string WorldUUID;
+        public string WorldToken;
+        public int SaveVersion;
+        public int BaseCloudVersion;
+        public bool CloudSyncEnabled;
+
+        public WorldMetadata()
+        {
+            WorldUUID = string.Empty;
+            WorldToken = string.Empty;
+            SaveVersion = 1;
+            BaseCloudVersion = 0;
+            CloudSyncEnabled = false;
+        }
+
+        public static WorldMetadata CreateNew(bool cloudEnabled)
+        {
+            WorldMetadata meta = new WorldMetadata();
+            meta.WorldUUID = Guid.NewGuid().ToString("N");
+            meta.WorldToken = Guid.NewGuid().ToString("N");
+            meta.SaveVersion = 1;
+            meta.BaseCloudVersion = 0;
+            meta.CloudSyncEnabled = cloudEnabled;
+            return meta;
+        }
+
+        public string ShortWorldId
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(WorldUUID)) return "--------";
+                return WorldUUID.Length >= 8 ? WorldUUID.Substring(0, 8) : WorldUUID;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Holds local player persistent identity and current spatial instance tag.
+    /// </summary>
+    public static class SessionIdentity
+    {
+        public const string WorldInstanceId = "World";
+
+        public static string LocalPlayerUuid { get; private set; }
+        public static string LocalInstanceId { get; set; }
+        public static WorldMetadata CurrentWorld { get; set; }
+
+        static SessionIdentity()
+        {
+            LocalPlayerUuid = string.Empty;
+            LocalInstanceId = WorldInstanceId;
+            CurrentWorld = new WorldMetadata();
+        }
+
+        public static void Initialize(string persistedPlayerUuid)
+        {
+            if (string.IsNullOrEmpty(persistedPlayerUuid))
+            {
+                LocalPlayerUuid = Guid.NewGuid().ToString("N");
+            }
+            else
+            {
+                LocalPlayerUuid = persistedPlayerUuid;
+            }
+            LocalInstanceId = WorldInstanceId;
+        }
+
+        public static string ShortPlayerId
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(LocalPlayerUuid)) return "--------";
+                return LocalPlayerUuid.Length >= 8 ? LocalPlayerUuid.Substring(0, 8) : LocalPlayerUuid;
+            }
+        }
+
+        public static string NormalizeInstanceId(string instanceId)
+        {
+            return string.IsNullOrEmpty(instanceId) ? WorldInstanceId : instanceId;
+        }
+    }
+}
