@@ -1,6 +1,4 @@
 using System.Collections.Generic;
-using System.Reflection;
-using HarmonyLib;
 using MonomiPark.SlimeRancher.DataModel;
 using SlimeRancherMP.Core;
 using SlimeRancherMP.Net;
@@ -15,8 +13,6 @@ namespace SlimeRancherMP.Game.Sync
     /// </summary>
     public sealed class PlayerProfileModule
     {
-        private static readonly FieldInfo RespawnerInitPosField = AccessTools.Field(typeof(vp_PlayerRespawner), "m_InitialPosition");
-
         public sealed class PlayerProfileData
         {
             public string PlayerUuid;
@@ -29,28 +25,40 @@ namespace SlimeRancherMP.Game.Sync
 
         private readonly Dictionary<string, PlayerProfileData> _profilesByUuid = new Dictionary<string, PlayerProfileData>();
         private PlayerProfileData _pendingLocalProfile;
+        private bool _localProfileApplied;
         private float _nextProfilePushTime;
+
+        public bool HasPendingProfile { get { return _pendingLocalProfile != null; } }
 
         public void Reset()
         {
             _profilesByUuid.Clear();
             _pendingLocalProfile = null;
+            _localProfileApplied = false;
             _nextProfilePushTime = 0f;
         }
 
         public void ApplyPendingProfileIfAny()
         {
             if (_pendingLocalProfile == null || !WorldSyncController.IsInWorld()) return;
+            if (SceneContext.Instance.PlayerState == null || SceneContext.Instance.PlayerState.Ammo == null) return;
             PlayerProfileData pending = _pendingLocalProfile;
             _pendingLocalProfile = null;
             ApplyLocalProfile(pending);
+            _localProfileApplied = true;
+            _nextProfilePushTime = Time.realtimeSinceStartup + 2.0f;
         }
 
         public void Tick(float now)
         {
             if (SessionAuthority.IsClientMode && WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady)
             {
-                if (now >= _nextProfilePushTime)
+                if (_pendingLocalProfile != null)
+                {
+                    ApplyPendingProfileIfAny();
+                    return;
+                }
+                if (_localProfileApplied && now >= _nextProfilePushTime)
                 {
                     _nextProfilePushTime = now + 3.0f;
                     SendLocalProfileToAuthority();
@@ -103,19 +111,28 @@ namespace SlimeRancherMP.Game.Sync
 
         private static Vector3 GetDefaultRanchSpawnPosition()
         {
+            // Find a main Ranch plot (prefer plot01) so new clients spawn in the Ranch courtyard
+            // rather than on top of the Host if the Host is exploring far away.
+            LandPlotLocation[] plots = Object.FindObjectsOfType<LandPlotLocation>();
+            LandPlotLocation fallback = null;
+            for (int i = 0; i < plots.Length; i++)
+            {
+                LandPlotLocation loc = plots[i];
+                if (loc == null || string.IsNullOrEmpty(loc.id)) continue;
+                if (loc.id == "plot01" || loc.id == "plot02")
+                {
+                    return loc.transform.position + new Vector3(0f, 1.5f, -5.5f);
+                }
+                if (fallback == null) fallback = loc;
+            }
+            if (fallback != null)
+            {
+                return fallback.transform.position + new Vector3(0f, 1.5f, -5.5f);
+            }
+
             if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
             {
-                vp_PlayerRespawner resp = SceneContext.Instance.Player.GetComponent<vp_PlayerRespawner>();
-                if (resp != null && RespawnerInitPosField != null)
-                {
-                    object val = RespawnerInitPosField.GetValue(resp);
-                    if (val is Vector3)
-                    {
-                        Vector3 initPos = (Vector3)val;
-                        if (initPos != Vector3.zero) return initPos;
-                    }
-                }
-                return SceneContext.Instance.Player.transform.position + Vector3.back * 2.0f;
+                return SceneContext.Instance.Player.transform.position + Vector3.back * 2.5f;
             }
             return Vector3.zero;
         }
@@ -123,6 +140,7 @@ namespace SlimeRancherMP.Game.Sync
         public void SendLocalProfileToAuthority()
         {
             if (!SessionAuthority.IsClientMode || !WorldSyncController.IsInWorld()) return;
+            if (!_localProfileApplied || _pendingLocalProfile != null) return;
             NetworkManager net = NetworkManager.Instance;
             if (net == null) return;
 
@@ -149,9 +167,15 @@ namespace SlimeRancherMP.Game.Sync
             }
             else if (profile.PlayerUuid == SessionIdentity.LocalPlayerUuid)
             {
-                if (WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady && WorldSyncController.IsInWorld())
+                if (WorldSyncController.Instance != null
+                    && WorldSyncController.Instance.IsClientWorldReady
+                    && WorldSyncController.IsInWorld()
+                    && SceneContext.Instance.PlayerState != null
+                    && SceneContext.Instance.PlayerState.Ammo != null)
                 {
                     ApplyLocalProfile(profile);
+                    _localProfileApplied = true;
+                    _nextProfilePushTime = Time.realtimeSinceStartup + 2.0f;
                 }
                 else
                 {
@@ -219,10 +243,10 @@ namespace SlimeRancherMP.Game.Sync
                 Ammo ammo = ps.Ammo;
                 if (ammo != null && profile.SlotIds != null && profile.SlotCounts != null)
                 {
+                    ammo.Clear();
                     int n = System.Math.Min(ammo.GetUsableSlotCount(), profile.SlotIds.Length);
                     for (int i = 0; i < n; i++)
                     {
-                        ammo.Clear(i);
                         Identifiable.Id id = (Identifiable.Id)profile.SlotIds[i];
                         int count = profile.SlotCounts[i];
                         if (id != Identifiable.Id.NONE && count > 0)
@@ -231,6 +255,8 @@ namespace SlimeRancherMP.Game.Sync
                         }
                     }
                 }
+                Plugin.Log.LogInfo(string.Format("[SRMP] Perfil aplicado (pos={0}, slots={1}).",
+                    profile.Position, profile.SlotIds != null ? profile.SlotIds.Length : 0));
 
                 for (int i = 0; i < profile.Upgrades.Count; i++)
                 {

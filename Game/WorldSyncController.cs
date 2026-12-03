@@ -127,6 +127,39 @@ namespace SlimeRancherMP.Game
             {
                 desiredPos.y = minFloorY;
             }
+
+            // Second pass: if shooting fast downward toward nearby floor mesh, lift above impact and soften downward velocity
+            if (vel.sqrMagnitude > 1.0f && vel.y < -1.0f)
+            {
+                Vector3 velDir = vel.normalized;
+                RaycastHit[] velHits = Physics.RaycastAll(desiredPos + Vector3.up * 0.2f, velDir, 1.0f, ~0, QueryTriggerInteraction.Ignore);
+                float bestVelDist = float.MaxValue;
+                bool foundVelHit = false;
+                RaycastHit bestVelHit = default(RaycastHit);
+                for (int i = 0; i < velHits.Length; i++)
+                {
+                    Collider col = velHits[i].collider;
+                    if (col == null) continue;
+                    if (col.transform.IsChildOf(player.transform)) continue;
+                    if (col.GetComponentInParent<Identifiable>() != null) continue;
+                    if (velHits[i].distance < bestVelDist)
+                    {
+                        bestVelDist = velHits[i].distance;
+                        bestVelHit = velHits[i];
+                        foundVelHit = true;
+                    }
+                }
+                if (foundVelHit)
+                {
+                    desiredPos = bestVelHit.point + bestVelHit.normal * 0.35f;
+                    float intoGround = Vector3.Dot(vel, bestVelHit.normal);
+                    if (intoGround < 0f)
+                    {
+                        vel = Vector3.ProjectOnPlane(vel, bestVelHit.normal) + bestVelHit.normal * 1.5f;
+                    }
+                }
+            }
+
             return desiredPos;
         }
 
@@ -199,6 +232,11 @@ namespace SlimeRancherMP.Game
             }
 
             _wasInWorld = true;
+
+            if (SessionAuthority.IsClientMode && IsClientWorldReady && _profiles.HasPendingProfile)
+            {
+                _profiles.ApplyPendingProfileIfAny();
+            }
 
             // Keep simulation running even if a player opens the Escape pause menu
             if (Time.timeScale != 1f)

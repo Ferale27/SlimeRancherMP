@@ -93,7 +93,7 @@ namespace SlimeRancherMP.Net
             _handshakeDone = true;
             CurrentPingMs = 0;
 
-            string hostName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Host";
+            string hostName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Host";
             WorldMetadata meta = WorldMetadata.CreateNew(false);
             SessionAuthority.BeginAsHost(meta, hostName);
 
@@ -163,7 +163,7 @@ namespace SlimeRancherMP.Net
             text = text.Trim();
             if (text.Length == 0) return;
 
-            string sender = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
+            string sender = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             AddChat(sender, text, false);
 
             if (!IsConnectedOrHosting) return;
@@ -269,7 +269,7 @@ namespace SlimeRancherMP.Net
 
         private void SendHandshake()
         {
-            string name = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
+            string name = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             string uuidToSend = !string.IsNullOrEmpty(_sessionClientUuid) ? _sessionClientUuid : SessionIdentity.LocalPlayerUuid;
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -388,7 +388,7 @@ namespace SlimeRancherMP.Net
             SessionAuthority.RegisterMember(peerId, peerUuid, newPlayer.Name, joinSeq);
             AddSystemChat(newPlayer.Name + " se unio a la partida.");
 
-            string hostName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Host";
+            string hostName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Host";
             double worldTime = 0.0;
             int currency = 0;
             if (SceneContext.Instance != null)
@@ -487,7 +487,7 @@ namespace SlimeRancherMP.Net
                 }
             }
 
-            string localName = Plugin.Instance != null ? Plugin.Instance.PlayerName.Value : "Rancher";
+            string localName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             SessionAuthority.BeginAsClient(worldUuid, saveVersion, authorityUuid, localJoinSeq, localName);
 
             for (int i = 0; i < count; i++)

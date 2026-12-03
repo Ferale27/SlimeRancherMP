@@ -682,7 +682,11 @@ namespace SlimeRancherMP.Game.Sync
             if (spawned != null)
             {
                 Rigidbody rb = spawned.GetComponent<Rigidbody>();
-                if (rb != null) rb.velocity = vel;
+                if (rb != null)
+                {
+                    rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+                    rb.velocity = vel;
+                }
             }
         }
 
