@@ -14,6 +14,8 @@ if (-not (Test-Path $pluginsDir)) {
     New-Item -ItemType Directory -Path $pluginsDir -Force | Out-Null
 }
 
+Copy-Item "$srcDir\lib\LiteNetLib.dll" "$pluginsDir\LiteNetLib.dll" -Force
+
 $refs = @(
     "$bepCore\BepInEx.dll",
     "$bepCore\0Harmony.dll",

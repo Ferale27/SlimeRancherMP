@@ -22,6 +22,7 @@ namespace SlimeRancherMP
         public const string PluginVersion = "0.3.1";
 
         private static bool _resolverRegistered;
+        private static Assembly _liteNetLibAsm;
 
         static Plugin()
         {
@@ -30,9 +31,55 @@ namespace SlimeRancherMP
 
         public static void EnsureEmbeddedAssemblies()
         {
-            if (_resolverRegistered) return;
-            _resolverRegistered = true;
-            AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
+            if (!_resolverRegistered)
+            {
+                _resolverRegistered = true;
+                AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
+            }
+            if (_liteNetLibAsm == null)
+            {
+                _liteNetLibAsm = LoadOrFindLiteNetLib();
+            }
+        }
+
+        private static Assembly LoadOrFindLiteNetLib()
+        {
+            try
+            {
+                Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < loaded.Length; i++)
+                {
+                    if (string.Equals(loaded[i].GetName().Name, "LiteNetLib", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return loaded[i];
+                    }
+                }
+
+                using (Stream s = typeof(Plugin).Assembly.GetManifestResourceStream("SlimeRancherMP.LiteNetLib.dll"))
+                {
+                    if (s == null)
+                    {
+                        UnityEngine.Debug.LogError("[SRMP] Embedded resource SlimeRancherMP.LiteNetLib.dll not found!");
+                        return null;
+                    }
+                    byte[] buf = new byte[s.Length];
+                    int read = 0;
+                    while (read < buf.Length)
+                    {
+                        int n = s.Read(buf, read, buf.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    Assembly asm = Assembly.Load(buf);
+                    UnityEngine.Debug.Log("[SRMP] Preloaded embedded LiteNetLib: " + (asm != null ? asm.FullName : "null"));
+                    return asm;
+                }
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogError("[SRMP] Failed to load embedded LiteNetLib: " + ex);
+                return null;
+            }
         }
 
         private static Assembly ResolveEmbeddedAssembly(object sender, ResolveEventArgs args)
@@ -43,29 +90,9 @@ namespace SlimeRancherMP
             {
                 return null;
             }
-
-            Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
-            for (int i = 0; i < loaded.Length; i++)
-            {
-                if (string.Equals(loaded[i].GetName().Name, "LiteNetLib", StringComparison.OrdinalIgnoreCase))
-                {
-                    return loaded[i];
-                }
-            }
-
-            using (Stream s = typeof(Plugin).Assembly.GetManifestResourceStream("SlimeRancherMP.LiteNetLib.dll"))
-            {
-                if (s == null) return null;
-                byte[] buf = new byte[s.Length];
-                int read = 0;
-                while (read < buf.Length)
-                {
-                    int n = s.Read(buf, read, buf.Length - read);
-                    if (n <= 0) break;
-                    read += n;
-                }
-                return Assembly.Load(buf);
-            }
+            if (_liteNetLibAsm != null) return _liteNetLibAsm;
+            _liteNetLibAsm = LoadOrFindLiteNetLib();
+            return _liteNetLibAsm;
         }
 
         public static Plugin Instance { get; private set; }
@@ -124,6 +151,7 @@ namespace SlimeRancherMP
 
         private void Awake()
         {
+            EnsureEmbeddedAssemblies();
             Instance = this;
             Log = Logger;
 
