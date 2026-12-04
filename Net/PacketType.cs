@@ -42,6 +42,8 @@ namespace SlimeRancherMP.Net
         TimeFastForward = 38,
         HandshakeRejected = 39,
         PlayerProfileSync = 40,
-        InstanceChanged = 41
+        InstanceChanged = 41,
+        ClientBreakCrateRequest = 42,
+        PlotCropPlanted = 43
     }
 }

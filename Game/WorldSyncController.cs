@@ -187,9 +187,17 @@ namespace SlimeRancherMP.Game
                 && SceneContext.Instance.GameModel != null;
         }
 
+        public static bool IsCrateIdent(Identifiable.Id id)
+        {
+            return Identifiable.STANDARD_CRATE_CLASS.Contains(id)
+                || id == Identifiable.Id.CRATE_PARTY_01
+                || id == Identifiable.Id.DAILY_EXCHANGE_CRATE
+                || id == Identifiable.Id.SPECIAL_EXCHANGE_CRATE;
+        }
+
         public static bool IsSyncableIdent(Identifiable.Id id)
         {
-            return Identifiable.IsSlime(id) || Identifiable.IsPlort(id) || Identifiable.IsFood(id);
+            return Identifiable.IsSlime(id) || Identifiable.IsPlort(id) || Identifiable.IsFood(id) || IsCrateIdent(id);
         }
 
         public void ResetSyncState()
@@ -379,6 +387,7 @@ namespace SlimeRancherMP.Game
         public void SendOwnedActorUpdate(long hostActorId, Vector3 pos, Quaternion rot) { _actors.SendOwnedActorUpdate(hostActorId, pos, rot); }
         public void ReleaseActorOwnership(long hostActorId, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.ReleaseActorOwnership(hostActorId, pos, rot, vel); }
         public void RequestHostSpawnActor(Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.RequestHostSpawnActor(ident, reg, pos, rot, vel); }
+        public void RequestBreakCrateOnHost(long hostActorId) { _actors.RequestBreakCrateOnHost(hostActorId); }
         public void NotifyLocalActorSpawned(long actorId, Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, GameObject go) { _actors.NotifyLocalActorSpawned(actorId, ident, reg, pos, rot, go); }
         public void NotifyLocalActorDestroyed(GameObject actorObj) { _actors.NotifyLocalActorDestroyed(actorObj); }
         public void NotifyLocalVacExpelled() { _profiles.SendLocalProfileToAuthority(); }
@@ -393,6 +402,7 @@ namespace SlimeRancherMP.Game
         public void NotifyLocalFeederSpeed(SlimeFeeder feeder, SlimeFeeder.FeedSpeed speed) { _ranch.NotifyLocalFeederSpeed(feeder, speed); }
         public void NotifyLocalPlotReplaced(string plotId, LandPlot.Id typeId) { _ranch.NotifyLocalPlotReplaced(plotId, typeId); }
         public void NotifyLocalPlotUpgraded(string plotId, LandPlot.Upgrade upgrade) { _ranch.NotifyLocalPlotUpgraded(plotId, upgrade); }
+        public void NotifyLocalCropPlanted(string plotId, Identifiable.Id cropId, bool isReplacement) { _ranch.NotifyLocalCropPlanted(plotId, cropId, isReplacement); }
 
         public void NotifyLocalKeysChanged() { _progress.NotifyLocalKeysChanged(); }
         public void NotifyLocalDoorStateChanged(string doorId, AccessDoor.State state) { _progress.NotifyLocalDoorStateChanged(doorId, state); }

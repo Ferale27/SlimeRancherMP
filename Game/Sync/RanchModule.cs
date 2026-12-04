@@ -196,6 +196,23 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        public void NotifyLocalCropPlanted(string plotId, Identifiable.Id cropId, bool isReplacement)
+        {
+            NetworkManager net = NetworkManager.Instance;
+            if (net == null || !SessionAuthority.IsSessionActive || WorldSyncController.IsApplyingRemote) return;
+            if (string.IsNullOrEmpty(plotId) || cropId == Identifiable.Id.NONE) return;
+            if (Plugin.Instance == null || !Plugin.Instance.SyncPlots.Value) return;
+
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteString(SessionIdentity.LocalInstanceId);
+                pw.WriteString(plotId);
+                pw.WriteInt32((int)cropId);
+                pw.WriteBool(isReplacement);
+                net.SendReliable(PacketType.PlotCropPlanted, pw.ToArray(), -1);
+            }
+        }
+
         public bool HandlePacket(PacketType type, int senderPeerId, PacketReader pr, byte[] rawPayload, NetworkManager net)
         {
             switch (type)
@@ -241,6 +258,24 @@ namespace SlimeRancherMP.Game.Sync
                         if (SessionAuthority.IsLocalAuthority)
                         {
                             net.SendReliable(PacketType.PlotUpgraded, rawPayload, senderPeerId);
+                        }
+                    }
+                    return true;
+
+                case PacketType.PlotCropPlanted:
+                    if (Plugin.Instance != null && Plugin.Instance.SyncPlots.Value)
+                    {
+                        string instId = SessionIdentity.NormalizeInstanceId(pr.ReadString());
+                        string plotId = pr.ReadString();
+                        Identifiable.Id cropId = (Identifiable.Id)pr.ReadInt32();
+                        bool isReplacement = pr.ReadBool();
+                        if (instId == SessionIdentity.LocalInstanceId)
+                        {
+                            ApplyRemoteCropPlanted(instId, plotId, cropId, isReplacement);
+                        }
+                        if (SessionAuthority.IsLocalAuthority)
+                        {
+                            net.SendReliable(PacketType.PlotCropPlanted, rawPayload, senderPeerId);
                         }
                     }
                     return true;
@@ -440,6 +475,30 @@ namespace SlimeRancherMP.Game.Sync
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning("[SRMP] Error replicando mejora en plot " + plotId + ": " + ex.Message);
+            }
+            finally
+            {
+                WorldSyncController.EndApplyingRemote();
+            }
+        }
+
+        public static void ApplyRemoteCropPlanted(string instanceId, string plotId, Identifiable.Id cropId, bool isReplacement)
+        {
+            if (!WorldSyncController.IsInWorld()) return;
+            LandPlotLocation loc = SceneRegistry.GetPlotLocation(instanceId, plotId);
+            if (loc == null) return;
+
+            GardenCatcher catcher = loc.GetComponentInChildren<GardenCatcher>();
+            if (catcher == null) return;
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                catcher.Plant(cropId, isReplacement);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[SRMP] Error replicando cultivo en plot " + plotId + ": " + ex.Message);
             }
             finally
             {

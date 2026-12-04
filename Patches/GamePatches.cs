@@ -117,11 +117,11 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(AutoSaveDirector), "LoadNewGame")]
         [HarmonyPrefix]
-        private static void AutoSaveDirector_LoadNewGame_Prefix(string gameName)
+        private static void AutoSaveDirector_LoadNewGame_Prefix(string displayName)
         {
-            if (!string.IsNullOrEmpty(gameName))
+            if (!string.IsNullOrEmpty(displayName))
             {
-                WorldSyncController.CurrentLocalSaveKey = gameName;
+                WorldSyncController.CurrentLocalSaveKey = displayName;
             }
         }
 
@@ -139,8 +139,16 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(AutoSaveDirector), "OnGameLoaded")]
         [HarmonyPostfix]
-        private static void AutoSaveDirector_OnGameLoaded_Postfix()
+        private static void AutoSaveDirector_OnGameLoaded_Postfix(AutoSaveDirector __instance)
         {
+            if (!IsConnectedClient() && __instance != null && __instance.SavedGame != null && __instance.SavedGame.GameState != null)
+            {
+                string canonicalGameName = __instance.SavedGame.GameState.gameName;
+                if (!string.IsNullOrEmpty(canonicalGameName) && canonicalGameName != WorldSyncController.RemoteGameName)
+                {
+                    WorldSyncController.CurrentLocalSaveKey = canonicalGameName;
+                }
+            }
             if (WorldSyncController.Instance != null)
             {
                 WorldSyncController.Instance.OnLocalGameLoaded();
@@ -481,6 +489,25 @@ namespace SlimeRancherMP.Patches
             }
         }
 
+        [HarmonyPatch(typeof(GardenCatcher), "OnTriggerEnter")]
+        [HarmonyPrefix]
+        private static bool GardenCatcher_OnTriggerEnter_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(GardenCatcher), "Plant")]
+        [HarmonyPostfix]
+        private static void GardenCatcher_Plant_Postfix(GardenCatcher __instance, Identifiable.Id cropId, bool isReplacement)
+        {
+            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null || __instance == null) return;
+            LandPlotLocation loc = __instance.GetComponentInParent<LandPlotLocation>();
+            if (loc != null)
+            {
+                WorldSyncController.Instance.NotifyLocalCropPlanted(loc.id, cropId, isReplacement);
+            }
+        }
+
         // --- Client Simulation Lock (Puppet Mode) ---
 
         [HarmonyPatch(typeof(DirectedActorSpawner), "CanSpawn")]
@@ -493,6 +520,29 @@ namespace SlimeRancherMP.Patches
                 return false;
             }
             return true;
+        }
+
+        [HarmonyPatch(typeof(DirectedCrateSpawner), "Spawn")]
+        [HarmonyPrefix]
+        private static bool DirectedCrateSpawner_Spawn_Prefix()
+        {
+            return !(SessionAuthority.IsClientMode && Plugin.Instance != null && Plugin.Instance.SyncActors.Value);
+        }
+
+        [HarmonyPatch(typeof(BreakOnImpactBase), "BreakOpen")]
+        [HarmonyPrefix]
+        private static bool BreakOnImpactBase_BreakOpen_Prefix(BreakOnImpactBase __instance)
+        {
+            if (!IsClientSyncingActors()) return true;
+            if (__instance != null && WorldSyncController.Instance != null)
+            {
+                PuppetActor puppet = __instance.GetComponent<PuppetActor>();
+                if (puppet != null && puppet.HostActorId > 0 && (puppet.IsLocallyOwned || puppet.WasRecentlyLocallyOwned(2.0f)))
+                {
+                    WorldSyncController.Instance.RequestBreakCrateOnHost(puppet.HostActorId);
+                }
+            }
+            return false;
         }
 
         [HarmonyPatch(typeof(SpawnResource), "Update")]
@@ -602,9 +652,12 @@ namespace SlimeRancherMP.Patches
                 PuppetActor puppet = toExpel.GetComponent<PuppetActor>();
                 Rigidbody rbHeld = toExpel.GetComponent<Rigidbody>();
                 Vector3 velHeld = rbHeld != null ? rbHeld.velocity : Vector3.zero;
-                Vector3 safePosHeld = WorldSyncController.ClampSafeSpawnPosition(toExpel.transform.position, ref velHeld);
+                Vector3 clampedVel = velHeld;
+                Vector3 safePosHeld = WorldSyncController.ClampSafeSpawnPosition(toExpel.transform.position, ref clampedVel);
+                // Preserve full throw velocity for crates so point-blank throws still break on Host impact
+                Vector3 sendVel = WorldSyncController.IsCrateIdent(Identifiable.GetId(toExpel)) ? velHeld : clampedVel;
                 toExpel.transform.position = safePosHeld;
-                WorldSyncController.Instance.ReleaseActorOwnership(hostId, safePosHeld, toExpel.transform.rotation, velHeld);
+                WorldSyncController.Instance.ReleaseActorOwnership(hostId, safePosHeld, toExpel.transform.rotation, sendVel);
                 if (puppet != null) puppet.SetLocalOwnership(false);
                 return;
             }
@@ -658,7 +711,10 @@ namespace SlimeRancherMP.Patches
                     WorldSyncController.LastClientExpelledObj = __result;
                     return;
                 }
-                if (!WorldSyncController.IsApplyingRemote && WorldSyncController.IsSyncableIdent(ident))
+                bool isLoading = GameContext.Instance != null
+                    && GameContext.Instance.AutoSaveDirector != null
+                    && GameContext.Instance.AutoSaveDirector.IsLoadingGame();
+                if (!isLoading && !WorldSyncController.IsApplyingRemote && WorldSyncController.IsSyncableIdent(ident))
                 {
                     WorldSyncController.Instance.RegisterOrDeduplicateClientActor(actorId, ident, __result);
                 }
