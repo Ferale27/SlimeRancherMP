@@ -90,6 +90,7 @@ namespace SlimeRancherMP.RelayServer
             _net.AutoRecycle = true;
             _net.IPv6Enabled = false;
             _net.DisconnectTimeout = 20000;
+            _net.ChannelsCount = 2;
             _net.NatPunchModule.Init(natListener);
 
             if (!_net.Start(port))

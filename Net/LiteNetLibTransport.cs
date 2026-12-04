@@ -128,6 +128,7 @@ namespace SlimeRancherMP.Net
             _net.DisconnectTimeout = 15000;
             _net.PingInterval = 1500;
             _net.UpdateTime = 15;
+            _net.ChannelsCount = 2;
             _net.NatPunchModule.Init(_natListener);
         }
 
@@ -496,7 +497,9 @@ namespace SlimeRancherMP.Net
 
         private static byte GetChannel(DeliveryMethod method)
         {
-            return method == DeliveryMethod.Sequenced ? (byte)1 : (byte)0;
+            // LiteNetLib already separates DeliveryMethod sub-queues per channel index;
+            // keep channel 0 so peers with default ChannelsCount=1 never reject Sequenced packets.
+            return 0;
         }
 
         private void SendFramesToPeer(NetPeer peer, PacketType type, byte[] payload, DeliveryMethod method)
