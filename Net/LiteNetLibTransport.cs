@@ -506,6 +506,14 @@ namespace SlimeRancherMP.Net
         {
             if (payload.Length <= MaxChunkPayload)
             {
+                if (method == DeliveryMethod.Unreliable || method == DeliveryMethod.Sequenced || method == DeliveryMethod.ReliableSequenced)
+                {
+                    int maxSingle = peer.GetMaxSinglePacketSize(method);
+                    if (payload.Length + 2 > maxSingle)
+                    {
+                        method = DeliveryMethod.ReliableUnordered;
+                    }
+                }
                 NetDataWriter w = new NetDataWriter(false, payload.Length + 2);
                 w.Put((byte)0);
                 w.Put((byte)type);
@@ -534,9 +542,17 @@ namespace SlimeRancherMP.Net
 
         private void SendFramesViaRelay(NetPeer relayPeer, byte relayMsgType, int targetClientId, PacketType type, byte[] payload, DeliveryMethod method)
         {
-            byte dmByte = (byte)method;
             if (payload.Length <= MaxChunkPayload)
             {
+                if (method == DeliveryMethod.Unreliable || method == DeliveryMethod.Sequenced || method == DeliveryMethod.ReliableSequenced)
+                {
+                    int maxSingle = relayPeer.GetMaxSinglePacketSize(method);
+                    if (payload.Length + 8 > maxSingle)
+                    {
+                        method = DeliveryMethod.ReliableUnordered;
+                    }
+                }
+                byte dmByte = (byte)method;
                 NetDataWriter w = new NetDataWriter(false, payload.Length + 12);
                 w.Put(relayMsgType);
                 if (relayMsgType == RelayProtocol.MsgRelayDataToClient) w.Put(targetClientId);

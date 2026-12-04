@@ -306,6 +306,18 @@ namespace SlimeRancherMP.RelayServer
             }
         }
 
+        private static DeliveryMethod ClampDeliveryForSize(NetPeer target, DeliveryMethod dm, int extraHeaderBytes, int dataLength)
+        {
+            if (dm == DeliveryMethod.Unreliable || dm == DeliveryMethod.Sequenced || dm == DeliveryMethod.ReliableSequenced)
+            {
+                if (dataLength + extraHeaderBytes > target.GetMaxSinglePacketSize(dm))
+                {
+                    return DeliveryMethod.ReliableUnordered;
+                }
+            }
+            return dm;
+        }
+
         private static void HandleRelayDataToHost(NetPeer clientPeer, NetPacketReader reader)
         {
             ClientSession cs;
@@ -317,12 +329,13 @@ namespace SlimeRancherMP.RelayServer
 
             DeliveryMethod dm = (DeliveryMethod)reader.GetByte();
             byte[] data = reader.GetRemainingBytes();
+            dm = ClampDeliveryForSize(room.HostPeer, dm, 6, data.Length);
 
             NetDataWriter w = new NetDataWriter(false, data.Length + 6);
             w.Put(RelayProtocol.MsgRelayDataToHost);
             w.Put(cs.ClientId);
             w.Put(data);
-            room.HostPeer.Send(w, dm == DeliveryMethod.Sequenced ? (byte)1 : (byte)0, dm);
+            room.HostPeer.Send(w, 0, dm);
         }
 
         private static void HandleRelayDataToClient(NetPeer hostPeer, NetPacketReader reader)
@@ -338,10 +351,11 @@ namespace SlimeRancherMP.RelayServer
             ClientSession cs;
             if (room.ClientsById.TryGetValue(targetClientId, out cs) && cs.RelayActive && cs.Peer != null)
             {
+                DeliveryMethod actualDm = ClampDeliveryForSize(cs.Peer, dm, 2, data.Length);
                 NetDataWriter w = new NetDataWriter(false, data.Length + 2);
                 w.Put(RelayProtocol.MsgRelayDataToClient);
                 w.Put(data);
-                cs.Peer.Send(w, dm == DeliveryMethod.Sequenced ? (byte)1 : (byte)0, dm);
+                cs.Peer.Send(w, 0, actualDm);
             }
         }
 
@@ -354,16 +368,16 @@ namespace SlimeRancherMP.RelayServer
             DeliveryMethod dm = (DeliveryMethod)reader.GetByte();
             byte[] data = reader.GetRemainingBytes();
 
-            byte ch = dm == DeliveryMethod.Sequenced ? (byte)1 : (byte)0;
             foreach (KeyValuePair<int, ClientSession> kv in room.ClientsById)
             {
                 ClientSession cs = kv.Value;
                 if (cs.RelayActive && cs.Peer != null && cs.Peer.ConnectionState == ConnectionState.Connected)
                 {
+                    DeliveryMethod actualDm = ClampDeliveryForSize(cs.Peer, dm, 2, data.Length);
                     NetDataWriter w = new NetDataWriter(false, data.Length + 2);
                     w.Put(RelayProtocol.MsgRelayDataToClient);
                     w.Put(data);
-                    cs.Peer.Send(w, ch, dm);
+                    cs.Peer.Send(w, 0, actualDm);
                 }
             }
         }
