@@ -34,6 +34,7 @@ namespace SlimeRancherMP.Game
         private readonly WorldProgressModule _progress = new WorldProgressModule();
         private readonly SaveSyncModule _saves = new SaveSyncModule();
         private readonly PlayerProfileModule _profiles = new PlayerProfileModule();
+        private readonly RemoteRegionModule _regions = new RemoteRegionModule();
 
         private float _nextPlayerSendTime;
         private float _nextAvatarCheckTime;
@@ -210,6 +211,7 @@ namespace SlimeRancherMP.Game
             _actors.Reset();
             _progress.Reset();
             _profiles.Reset();
+            _regions.Reset();
             _wasInWorld = false;
             SceneRegistry.Invalidate();
         }
@@ -268,6 +270,7 @@ namespace SlimeRancherMP.Game
                 SendLocalPlayerTransform(net);
             }
 
+            _regions.Tick(net, now);
             _actors.Tick(net, now);
             _progress.Tick(net, now);
             _profiles.Tick(now);
@@ -293,9 +296,9 @@ namespace SlimeRancherMP.Game
             float yaw = _cachedPlayerObj.transform.eulerAngles.y;
             float pitch = _cachedCamera != null ? _cachedCamera.Pitch : 0f;
             bool vacActive = _cachedVac != null && _cachedVac.InVacMode();
-            int zoneId = SceneContext.Instance.PlayerZoneTracker != null
-                ? (int)SceneContext.Instance.PlayerZoneTracker.GetCurrentZone()
-                : 0;
+            int regionSetId = SceneContext.Instance.RegionRegistry != null
+                ? (int)SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId()
+                : (int)RegionRegistry.RegionSetId.HOME;
 
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -305,7 +308,7 @@ namespace SlimeRancherMP.Game
                 pw.WriteSingle(yaw);
                 pw.WriteSingle(pitch);
                 pw.WriteBool(vacActive);
-                pw.WriteInt32(zoneId);
+                pw.WriteInt32(regionSetId);
                 net.SendUnreliable(PacketType.PlayerTransform, pw.ToArray(), -1);
             }
         }
@@ -382,7 +385,11 @@ namespace SlimeRancherMP.Game
 
         public bool IsHostActorOwnedByClient(GameObject go) { return _actors.IsHostActorOwnedByClient(go); }
         public long GetMappedHostActorId(GameObject obj) { return _actors.GetMappedHostActorId(obj); }
-        public void ReleaseOwnershipsForPeer(int peerId) { _actors.ReleaseOwnershipsForPeer(peerId); }
+        public void ReleaseOwnershipsForPeer(int peerId)
+        {
+            _actors.ReleaseOwnershipsForPeer(peerId);
+            _regions.ReleasePeer(peerId);
+        }
         public void ClaimActorOwnership(long hostActorId) { _actors.ClaimActorOwnership(hostActorId); }
         public void SendOwnedActorUpdate(long hostActorId, Vector3 pos, Quaternion rot) { _actors.SendOwnedActorUpdate(hostActorId, pos, rot); }
         public void ReleaseActorOwnership(long hostActorId, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.ReleaseActorOwnership(hostActorId, pos, rot, vel); }

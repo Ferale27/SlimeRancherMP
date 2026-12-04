@@ -32,7 +32,8 @@
   - `Net/ITransport.cs`, `Net/PacketPool` (`PacketWriter.Rent()`), `HandshakeRejected`, `InstanceId` en `PlayerTransform`/actores/rancho.
   - `Game/Sync/*`: división de `WorldSyncController.cs` en `ActorSyncModule`, `RanchModule`, `WorldProgressModule`, `SaveSyncModule` (GZip en `ThreadPool`) y `PlayerProfileModule` (Vacpack/mejoras por `PlayerUUID`).
   - `ActorId` unificados en Cliente mediante `GameModel.InstantiateActor(long, ...)`.
-  - **Pendiente de capa de red avanzada para v0.3.x / v0.4.0**: implementar `LiteNetLibTransport : ITransport` (UDP + código de sala / NAT punchthrough / relay).
+  - Carga de regiones multi-jugador en Host (`RemoteRegionModule` + reparto justo por jugador en `ActorSyncModule`) para simular slimes, recursos y cajas allá donde explore cada jugador dentro del mismo `RegionSetId`.
+  - **Pendiente de capa de red avanzada para v0.3.1**: implementar `LiteNetLibTransport : ITransport` (UDP + código de sala / NAT punchthrough / relay).
 - **v0.4.0 (`ProtocolVersion = 4`) — Capa 2: Persistencia y Continuidad**
   - Replicación P2P periódica del `.sav` con `SaveVersion` incremental en hilo secundario.
   - Migración de Host en caliente sin recargar escena.

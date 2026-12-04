@@ -35,7 +35,8 @@ SlimeRancherMP/
 │       ├── RanchModule.cs             # Parcelas, mejoras, silos, comederos, mercado, gadgets y Newbucks HUD
 │       ├── WorldProgressModule.cs     # Llaves, puertas, Gordos, cápsulas, puzles, refinería, oasis y tiempo
 │       ├── SaveSyncModule.cs          # SavedGame + compresión GZip en ThreadPool + WorldSnapshot
-│       └── PlayerProfileModule.cs     # Vacpack, mejoras y posición por PlayerUUID
+│       ├── PlayerProfileModule.cs     # Vacpack, mejoras y posición por PlayerUUID
+│       └── RemoteRegionModule.cs      # Deshibernación y des-proxy de regiones por jugador remoto en Host
 ├── Patches/
 │   └── GamePatches.cs                 # Parches Harmony (incluye bloqueo de freeze Time.timeScale en pausa MP)
 ├── UI/

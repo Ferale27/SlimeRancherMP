@@ -68,6 +68,7 @@ namespace SlimeRancherMP.Game.Sync
         {
             public ActorModel Model;
             public float DistSqr;
+            public int PlayerIdx;
         }
 
         private struct SentState
@@ -99,7 +100,9 @@ namespace SlimeRancherMP.Game.Sync
         private readonly List<ActorModel> _toSendBuffer = new List<ActorModel>(128);
         private readonly List<byte> _toSendResStates = new List<byte>(128);
         private readonly List<float> _toSendScales = new List<float>(128);
-        private readonly List<Vector3> _remotePosBuffer = new List<Vector3>(16);
+        private readonly List<Vector3> _playerPosBuffer = new List<Vector3>(16);
+        private readonly List<int> _perPlayerSelectedCount = new List<int>(16);
+        private readonly List<bool> _candidateSelectedFlags = new List<bool>(256);
 
         private float _nextActorBatchTime;
 
@@ -118,7 +121,9 @@ namespace SlimeRancherMP.Game.Sync
             _toSendBuffer.Clear();
             _toSendResStates.Clear();
             _toSendScales.Clear();
-            _remotePosBuffer.Clear();
+            _playerPosBuffer.Clear();
+            _perPlayerSelectedCount.Clear();
+            _candidateSelectedFlags.Clear();
         }
 
         public void ClearClientActorsMap()
@@ -275,42 +280,48 @@ namespace SlimeRancherMP.Game.Sync
         {
             outActors.Clear();
             _candidatesBuffer.Clear();
-            _remotePosBuffer.Clear();
+            _playerPosBuffer.Clear();
 
             Dictionary<long, ActorModel> allActors = SceneContext.Instance.GameModel.AllActors();
             if (allActors == null || allActors.Count == 0) return;
 
             string normInst = SessionIdentity.NormalizeInstanceId(instanceId);
-            bool includeLocal = SessionIdentity.LocalInstanceId == normInst;
-            Vector3 hostPos = includeLocal && SceneContext.Instance.Player != null
-                ? SceneContext.Instance.Player.transform.position
-                : Vector3.zero;
+            if (SessionIdentity.LocalInstanceId == normInst && SceneContext.Instance.Player != null)
+            {
+                _playerPosBuffer.Add(SceneContext.Instance.Player.transform.position);
+            }
 
             foreach (RemotePlayerInfo rp in net.RemotePlayers)
             {
                 if (SessionIdentity.NormalizeInstanceId(rp.InstanceId) == normInst)
                 {
-                    _remotePosBuffer.Add(rp.Position);
+                    _playerPosBuffer.Add(rp.Position);
                 }
             }
 
-            if (!includeLocal && _remotePosBuffer.Count == 0) return;
+            int playerCount = _playerPosBuffer.Count;
+            if (playerCount == 0) return;
 
             foreach (ActorModel am in allActors.Values)
             {
                 if (am == null || !WorldSyncController.IsSyncableIdent(am.ident)) continue;
 
                 Vector3 actorPos = am.GetPos();
-                float minD2 = includeLocal ? (actorPos - hostPos).sqrMagnitude : float.MaxValue;
-                for (int i = 0; i < _remotePosBuffer.Count; i++)
+                float minD2 = float.MaxValue;
+                int bestPlayerIdx = 0;
+                for (int i = 0; i < playerCount; i++)
                 {
-                    float d2 = (actorPos - _remotePosBuffer[i]).sqrMagnitude;
-                    if (d2 < minD2) minD2 = d2;
+                    float d2 = (actorPos - _playerPosBuffer[i]).sqrMagnitude;
+                    if (d2 < minD2)
+                    {
+                        minD2 = d2;
+                        bestPlayerIdx = i;
+                    }
                 }
 
                 if (minD2 <= maxDistSqr)
                 {
-                    _candidatesBuffer.Add(new ActorDistPair { Model = am, DistSqr = minD2 });
+                    _candidatesBuffer.Add(new ActorDistPair { Model = am, DistSqr = minD2, PlayerIdx = bestPlayerIdx });
                 }
             }
 
@@ -319,10 +330,48 @@ namespace SlimeRancherMP.Game.Sync
                 return a.DistSqr.CompareTo(b.DistSqr);
             });
 
-            int limit = Math.Min(maxCount, _candidatesBuffer.Count);
-            for (int i = 0; i < limit; i++)
+            int totalCandidates = _candidatesBuffer.Count;
+            if (playerCount <= 1 || totalCandidates <= maxCount)
             {
-                outActors.Add(_candidatesBuffer[i].Model);
+                int limit = Math.Min(maxCount, totalCandidates);
+                for (int i = 0; i < limit; i++)
+                {
+                    outActors.Add(_candidatesBuffer[i].Model);
+                }
+                return;
+            }
+
+            _perPlayerSelectedCount.Clear();
+            for (int p = 0; p < playerCount; p++)
+            {
+                _perPlayerSelectedCount.Add(0);
+            }
+
+            _candidateSelectedFlags.Clear();
+            for (int i = 0; i < totalCandidates; i++)
+            {
+                _candidateSelectedFlags.Add(false);
+            }
+
+            // Guarantee each player receives nearby actors even when another player's ranch is crowded
+            int perPlayerQuota = Math.Max(48, maxCount / playerCount);
+            for (int i = 0; i < totalCandidates && outActors.Count < maxCount; i++)
+            {
+                int pIdx = _candidatesBuffer[i].PlayerIdx;
+                if (_perPlayerSelectedCount[pIdx] < perPlayerQuota)
+                {
+                    _perPlayerSelectedCount[pIdx]++;
+                    _candidateSelectedFlags[i] = true;
+                    outActors.Add(_candidatesBuffer[i].Model);
+                }
+            }
+
+            for (int i = 0; i < totalCandidates && outActors.Count < maxCount; i++)
+            {
+                if (!_candidateSelectedFlags[i])
+                {
+                    outActors.Add(_candidatesBuffer[i].Model);
+                }
             }
         }
 
@@ -368,7 +417,7 @@ namespace SlimeRancherMP.Game.Sync
         private void SendNearbyActorBatch(NetworkManager net, float now)
         {
             string instanceId = SessionIdentity.LocalInstanceId;
-            FillSortedNearbyActors(net, instanceId, 80f * 80f, 220, _toSendBuffer);
+            FillSortedNearbyActors(net, instanceId, 80f * 80f, 260, _toSendBuffer);
             if (_toSendBuffer.Count == 0) return;
 
             _toSendResStates.Clear();
