@@ -198,7 +198,11 @@ namespace SlimeRancherMP.Game
 
         public static bool IsSyncableIdent(Identifiable.Id id)
         {
-            return Identifiable.IsSlime(id) || Identifiable.IsPlort(id) || Identifiable.IsFood(id) || IsCrateIdent(id);
+            return Identifiable.IsSlime(id)
+                || Identifiable.IsPlort(id)
+                || Identifiable.IsFood(id)
+                || IsCrateIdent(id)
+                || Identifiable.IsOrnament(id);
         }
 
         public void ResetSyncState()

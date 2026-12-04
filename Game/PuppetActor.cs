@@ -59,6 +59,7 @@ namespace SlimeRancherMP.Game
 
         private Rigidbody _rb;
         private RigidbodyConstraints _defaultConstraints = RigidbodyConstraints.None;
+        private bool _defaultUseGravity = true;
         private Vacuumable _vac;
         private ResourceCycle _rc;
 
@@ -68,6 +69,7 @@ namespace SlimeRancherMP.Game
             if (_rb != null)
             {
                 _defaultConstraints = _rb.constraints;
+                _defaultUseGravity = _rb.useGravity;
             }
             _vac = GetComponent<Vacuumable>();
             _rc = GetComponent<ResourceCycle>();
@@ -107,7 +109,7 @@ namespace SlimeRancherMP.Game
             IsLocallyOwned = owned;
             if (_rb != null)
             {
-                _rb.useGravity = owned;
+                _rb.useGravity = owned ? _defaultUseGravity : false;
                 _rb.constraints = owned ? _defaultConstraints : RigidbodyConstraints.FreezeAll;
             }
         }
@@ -182,7 +184,7 @@ namespace SlimeRancherMP.Game
             {
                 if (_rb != null)
                 {
-                    if (!_rb.useGravity) _rb.useGravity = true;
+                    if (_rb.useGravity != _defaultUseGravity) _rb.useGravity = _defaultUseGravity;
                     if (_rb.constraints != _defaultConstraints) _rb.constraints = _defaultConstraints;
                 }
                 return;

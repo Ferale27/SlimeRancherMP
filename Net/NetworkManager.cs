@@ -30,6 +30,12 @@ namespace SlimeRancherMP.Net
         public bool IsSystem;
     }
 
+    public enum TransportBackend
+    {
+        UdpLiteNetLib = 0,
+        TcpLan = 1
+    }
+
     /// <summary>
     /// Coordinates session state, player roster, packet routing, ping, and chat.
     /// Decouples transport role from SessionAuthority and persistent PlayerUUID/WorldUUID.
@@ -38,13 +44,18 @@ namespace SlimeRancherMP.Net
     {
         public static NetworkManager Instance { get; private set; }
 
-        private readonly ITransport _transport = new NetworkTransport();
+        private readonly LiteNetLibTransport _udpTransport = new LiteNetLibTransport();
+        private readonly NetworkTransport _tcpTransport = new NetworkTransport();
+        private ITransport _transport;
         private readonly List<TransportEvent> _events = new List<TransportEvent>();
         private readonly Dictionary<int, RemotePlayerInfo> _players = new Dictionary<int, RemotePlayerInfo>();
         private readonly List<ChatEntry> _chatLog = new List<ChatEntry>();
 
-        public NetworkRole Role { get { return _transport.Role; } }
-        public bool IsConnectedOrHosting { get { return _transport.Role != NetworkRole.Offline; } }
+        public NetworkRole Role { get { return _transport != null ? _transport.Role : NetworkRole.Offline; } }
+        public bool IsConnectedOrHosting { get { return _transport != null && _transport.Role != NetworkRole.Offline; } }
+        public TransportBackend ActiveBackend { get; private set; }
+        public string ActiveRoomCode { get { return _transport == _udpTransport ? _udpTransport.RoomCode : ""; } }
+        public string TransportSummary { get { return _transport == _udpTransport ? _udpTransport.ConnectionSummary : "TCP LAN"; } }
         public int LocalPlayerId { get; private set; }
         public string StatusMessage { get; private set; }
         public int CurrentPingMs { get; private set; }
@@ -55,6 +66,10 @@ namespace SlimeRancherMP.Net
         private bool _handshakeDone;
         private string _lastHostIp;
         private int _lastHostPort;
+        private bool _lastWasOnlineRoom;
+        private string _lastRelayHost;
+        private int _lastRelayPort;
+        private string _lastRoomCode;
         private string _sessionClientUuid;
 
         public IEnumerable<RemotePlayerInfo> RemotePlayers { get { return _players.Values; } }
@@ -69,30 +84,22 @@ namespace SlimeRancherMP.Net
                 return;
             }
             Instance = this;
+            ActiveBackend = (Plugin.Instance != null && string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase))
+                ? TransportBackend.TcpLan
+                : TransportBackend.UdpLiteNetLib;
+            _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
             StatusMessage = "Desconectado";
         }
 
-        private void OnDestroy()
+        public void SetPreferredBackend(TransportBackend backend)
         {
-            Shutdown();
-            if (Instance == this) Instance = null;
+            if (IsConnectedOrHosting) return;
+            ActiveBackend = backend;
+            _transport = backend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
         }
 
-        public bool StartHost(int port)
+        private WorldMetadata PrepareHostSessionMetadata()
         {
-            Shutdown();
-            string err;
-            if (!_transport.StartHost(port, out err))
-            {
-                StatusMessage = "Error al crear host: " + err;
-                AddSystemChat(StatusMessage);
-                return false;
-            }
-
-            LocalPlayerId = 1;
-            _handshakeDone = true;
-            CurrentPingMs = 0;
-
             string hostName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Host";
             WorldMetadata meta = null;
             if (WorldSyncController.Instance != null)
@@ -108,19 +115,73 @@ namespace SlimeRancherMP.Net
             {
                 WorldSyncController.Instance.SaveHostSidecarNow();
             }
+            return meta;
+        }
 
-            StatusMessage = "Host activo (" + meta.ShortWorldId + ") puerto " + port;
-            AddSystemChat("Servidor iniciado en puerto " + port + " [Mundo " + meta.ShortWorldId + "].");
+        private void OnDestroy()
+        {
+            Shutdown();
+            if (Instance == this) Instance = null;
+        }
+
+        public bool StartHost(int port)
+        {
+            Shutdown();
+            _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
+            string err;
+            if (!_transport.StartHost(port, out err))
+            {
+                StatusMessage = "Error al crear host: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            LocalPlayerId = 1;
+            _handshakeDone = true;
+            CurrentPingMs = 0;
+
+            WorldMetadata meta = PrepareHostSessionMetadata();
+            string modeLabel = ActiveBackend == TransportBackend.TcpLan ? "TCP" : "UDP";
+            StatusMessage = "Host " + modeLabel + " activo (" + meta.ShortWorldId + ") :" + port;
+            AddSystemChat("Servidor " + modeLabel + " iniciado en puerto " + port + " [Mundo " + meta.ShortWorldId + "].");
+            return true;
+        }
+
+        public bool StartOnlineHost(string relayHost, int relayPort)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.UdpLiteNetLib;
+            _transport = _udpTransport;
+            _lastWasOnlineRoom = false;
+
+            string err;
+            if (!_udpTransport.StartOnlineHost(relayHost, relayPort, out err))
+            {
+                StatusMessage = "Error creando sala online: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            LocalPlayerId = 1;
+            _handshakeDone = true;
+            CurrentPingMs = 0;
+
+            WorldMetadata meta = PrepareHostSessionMetadata();
+            StatusMessage = "Host Online (" + meta.ShortWorldId + ") esperando codigo...";
+            AddSystemChat("Conectando al servidor de salas (" + relayHost + ":" + relayPort + ")...");
             return true;
         }
 
         public bool Connect(string ip, int port)
         {
             Shutdown();
+            _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
             _lastHostIp = ip;
             _lastHostPort = port;
+            _lastWasOnlineRoom = false;
+
             string err;
-            StatusMessage = "Conectando a " + ip + ":" + port + "...";
+            StatusMessage = "Conectando (" + (ActiveBackend == TransportBackend.TcpLan ? "TCP" : "UDP") + ") a " + ip + ":" + port + "...";
             if (!_transport.ConnectClient(ip, port, out err))
             {
                 StatusMessage = "No se pudo conectar: " + err;
@@ -133,8 +194,35 @@ namespace SlimeRancherMP.Net
             return true;
         }
 
+        public bool ConnectOnlineRoom(string relayHost, int relayPort, string roomCode)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.UdpLiteNetLib;
+            _transport = _udpTransport;
+            _lastWasOnlineRoom = true;
+            _lastRelayHost = relayHost;
+            _lastRelayPort = relayPort;
+            _lastRoomCode = (roomCode ?? "").Trim().ToUpperInvariant();
+
+            string err;
+            StatusMessage = "Buscando sala " + _lastRoomCode + "...";
+            if (!_udpTransport.ConnectOnlineRoom(relayHost, relayPort, _lastRoomCode, out err))
+            {
+                StatusMessage = "No se pudo unir a sala: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            _handshakeDone = false;
+            return true;
+        }
+
         public bool Reconnect()
         {
+            if (_lastWasOnlineRoom && !string.IsNullOrEmpty(_lastRoomCode))
+            {
+                return ConnectOnlineRoom(_lastRelayHost, _lastRelayPort, _lastRoomCode);
+            }
             if (string.IsNullOrEmpty(_lastHostIp) || _lastHostPort <= 0)
             {
                 AddSystemChat("No hay ultima direccion para reconectar.");
@@ -149,7 +237,7 @@ namespace SlimeRancherMP.Net
             {
                 WorldSyncController.Instance.SaveHostSidecarNow();
             }
-            _transport.Stop();
+            if (_transport != null) _transport.Stop();
             ClearAllRemotePlayers();
             LocalPlayerId = 0;
             _handshakeDone = false;
@@ -277,8 +365,16 @@ namespace SlimeRancherMP.Net
                     break;
 
                 case TransportEvent.EventKind.Error:
-                    AddSystemChat("Red: " + ev.Message);
-                    Plugin.Log.LogWarning("[SRMP] " + ev.Message);
+                    if (Role == NetworkRole.Host && ev.Message != null && ev.Message.StartsWith("Sala online creada"))
+                    {
+                        StatusMessage = "Host Online | Sala: " + ActiveRoomCode;
+                        AddSystemChat(ev.Message);
+                    }
+                    else
+                    {
+                        AddSystemChat("Red: " + ev.Message);
+                    }
+                    Plugin.Log.LogInfo("[SRMP] " + ev.Message);
                     break;
             }
         }

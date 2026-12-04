@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -17,7 +19,54 @@ namespace SlimeRancherMP
     {
         public const string PluginGuid = "com.ferale.slimeranchermp";
         public const string PluginName = "SlimeRancherMP";
-        public const string PluginVersion = "0.3.0";
+        public const string PluginVersion = "0.3.1";
+
+        private static bool _resolverRegistered;
+
+        static Plugin()
+        {
+            EnsureEmbeddedAssemblies();
+        }
+
+        public static void EnsureEmbeddedAssemblies()
+        {
+            if (_resolverRegistered) return;
+            _resolverRegistered = true;
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
+        }
+
+        private static Assembly ResolveEmbeddedAssembly(object sender, ResolveEventArgs args)
+        {
+            if (args == null || string.IsNullOrEmpty(args.Name)) return null;
+            if (!args.Name.StartsWith("LiteNetLib,", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(args.Name, "LiteNetLib", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                if (string.Equals(loaded[i].GetName().Name, "LiteNetLib", StringComparison.OrdinalIgnoreCase))
+                {
+                    return loaded[i];
+                }
+            }
+
+            using (Stream s = typeof(Plugin).Assembly.GetManifestResourceStream("SlimeRancherMP.LiteNetLib.dll"))
+            {
+                if (s == null) return null;
+                byte[] buf = new byte[s.Length];
+                int read = 0;
+                while (read < buf.Length)
+                {
+                    int n = s.Read(buf, read, buf.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                return Assembly.Load(buf);
+            }
+        }
 
         public static Plugin Instance { get; private set; }
         public static ManualLogSource Log { get; private set; }
@@ -27,6 +76,9 @@ namespace SlimeRancherMP
         public ConfigEntry<string> PlayerName { get; private set; }
         public ConfigEntry<string> DefaultIp { get; private set; }
         public ConfigEntry<int> DefaultPort { get; private set; }
+        public ConfigEntry<string> TransportMode { get; private set; }
+        public ConfigEntry<string> RelayHost { get; private set; }
+        public ConfigEntry<int> RelayPort { get; private set; }
         public ConfigEntry<int> TickRateHz { get; private set; }
         public ConfigEntry<bool> SyncTime { get; private set; }
         public ConfigEntry<bool> SharedMoney { get; private set; }
@@ -110,7 +162,10 @@ namespace SlimeRancherMP
 
             PlayerName = Config.Bind("Player", "PlayerName", "Beatrix", "Nombre visible para otros jugadores.");
             DefaultIp = Config.Bind("Network", "DefaultIp", "127.0.0.1", "IP por defecto al conectar como cliente.");
-            DefaultPort = Config.Bind("Network", "DefaultPort", 27015, "Puerto TCP usado para host/cliente.");
+            DefaultPort = Config.Bind("Network", "DefaultPort", 27015, "Puerto usado para host/cliente.");
+            TransportMode = Config.Bind("Network", "TransportMode", "UDP", "Transporte por defecto: UDP (LiteNetLib) o TCP (LAN clasico).");
+            RelayHost = Config.Bind("Network", "RelayHost", "127.0.0.1", "IP o dominio del servidor de salas online (NAT Punchthrough / Relay).");
+            RelayPort = Config.Bind("Network", "RelayPort", 27016, "Puerto UDP del servidor de salas online.");
             TickRateHz = Config.Bind("Network", "TickRateHz", 20, "Frecuencia de envio de posicion del jugador (5-60 Hz).");
 
             SyncTime = Config.Bind("Sync", "SyncTime", true, "Sincronizar la hora del mundo desde el host.");

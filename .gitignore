@@ -7,6 +7,7 @@ obj/
 *.suo
 *.pdb
 *.dll
+!lib/LiteNetLib.dll
 
 # OS / Logs
 Thumbs.db

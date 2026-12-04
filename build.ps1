@@ -27,13 +27,17 @@ $refs = @(
     "$managedDir\UnityEngine.TextRenderingModule.dll",
     "$managedDir\UnityEngine.AudioModule.dll",
     "$managedDir\UnityEngine.UIModule.dll",
-    "$managedDir\UnityEngine.AnimationModule.dll"
+    "$managedDir\UnityEngine.AnimationModule.dll",
+    "$srcDir\lib\LiteNetLib.dll"
 )
 
 $refArgs = $refs | ForEach-Object { "/r:$_" }
-$csFiles = Get-ChildItem $srcDir -Recurse -Filter *.cs | Select-Object -ExpandProperty FullName
+$resArg = "/resource:`"$srcDir\lib\LiteNetLib.dll`",SlimeRancherMP.LiteNetLib.dll"
+$csFiles = Get-ChildItem $srcDir -Recurse -Filter *.cs |
+    Where-Object { $_.FullName -notmatch '\\(RelayServer|obj|bin)\\' } |
+    Select-Object -ExpandProperty FullName
 
-& $csc /target:library /optimize+ /debug:pdbonly /nologo /out:$outDll $refArgs $csFiles
+& $csc /target:library /optimize+ /debug:pdbonly /nologo $resArg /out:$outDll $refArgs $csFiles
 
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"

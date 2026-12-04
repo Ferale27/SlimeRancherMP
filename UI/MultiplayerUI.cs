@@ -21,9 +21,14 @@ namespace SlimeRancherMP.UI
 
         private string _ipInput = "127.0.0.1";
         private string _portInput = "27015";
+        private string _relayHostInput = "127.0.0.1";
+        private string _relayPortInput = "27016";
+        private string _roomCodeInput = "";
+        private int _connTab = 1; // 0 = Sala Online, 1 = UDP Directo, 2 = TCP LAN
         private string _nameInput = "Beatrix";
         private string _chatInput = "";
         private bool _initializedInputs = false;
+        private static readonly string[] ConnTabLabels = new string[] { "Sala Online", "UDP Directo", "TCP LAN" };
 
         private void Update()
         {
@@ -36,6 +41,9 @@ namespace SlimeRancherMP.UI
             {
                 _ipInput = Plugin.Instance.EffectiveIp;
                 _portInput = Plugin.Instance.EffectivePort.ToString();
+                _relayHostInput = Plugin.Instance.RelayHost.Value;
+                _relayPortInput = Plugin.Instance.RelayPort.Value.ToString();
+                _connTab = string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
                 _nameInput = Plugin.Instance.EffectivePlayerName;
                 _initializedInputs = true;
             }
@@ -111,11 +119,12 @@ namespace SlimeRancherMP.UI
             string stateText;
             if (net.Role == NetworkRole.Host)
             {
-                stateText = string.Format("<b>HOST</b> | Jugadores: {0} | [F10] Menu | [Y] Chat", net.PlayerCount);
+                string roomPart = !string.IsNullOrEmpty(net.ActiveRoomCode) ? (" | Sala: " + net.ActiveRoomCode) : "";
+                stateText = string.Format("<b>HOST</b>{0} | Jugadores: {1} | [F10] Menu", roomPart, net.PlayerCount);
             }
             else if (net.Role == NetworkRole.Client)
             {
-                stateText = string.Format("<b>CLIENTE</b> | Jugadores: {0} | {1} ms | [F10] Menu", net.PlayerCount, net.CurrentPingMs);
+                stateText = string.Format("<b>CLIENTE</b> ({0}) | Jugadores: {1} | {2} ms | [F10]", net.TransportSummary, net.PlayerCount, net.CurrentPingMs);
             }
             else
             {
@@ -212,16 +221,11 @@ namespace SlimeRancherMP.UI
             }
             GUILayout.EndHorizontal();
 
-            // Connection controls
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("IP:", GUILayout.Width(25));
-            _ipInput = GUILayout.TextField(_ipInput, 48, GUILayout.Width(165));
-            GUILayout.Label("Puerto:", GUILayout.Width(50));
-            _portInput = GUILayout.TextField(_portInput, 6, GUILayout.Width(70));
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(6);
-            GUILayout.BeginHorizontal();
+            // Connection mode tabs
+            GUI.enabled = !net.IsConnectedOrHosting;
+            _connTab = GUILayout.Toolbar(_connTab, ConnTabLabels);
+            GUI.enabled = true;
+            GUILayout.Space(4);
 
             int port;
             if (!int.TryParse(_portInput, out port) || port < 1 || port > 65535)
@@ -229,25 +233,85 @@ namespace SlimeRancherMP.UI
                 port = 27015;
             }
 
-            GUI.enabled = !net.IsConnectedOrHosting;
-            if (GUILayout.Button("Crear Host", GUILayout.Height(28)))
+            int relayPort;
+            if (!int.TryParse(_relayPortInput, out relayPort) || relayPort < 1 || relayPort > 65535)
             {
-                SaveConnDefaults(port);
-                net.StartHost(port);
+                relayPort = 27016;
             }
-            if (GUILayout.Button("Unirse (Cliente)", GUILayout.Height(28)))
+
+            if (_connTab == 0)
             {
-                SaveConnDefaults(port);
-                net.Connect(_ipInput.Trim(), port);
+                // Online Room Code mode (LiteNetLib + NAT Punchthrough + Relay)
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Relay:", GUILayout.Width(42));
+                _relayHostInput = GUILayout.TextField(_relayHostInput, 64, GUILayout.Width(175));
+                GUILayout.Label(":", GUILayout.Width(10));
+                _relayPortInput = GUILayout.TextField(_relayPortInput, 6, GUILayout.Width(60));
+                GUILayout.EndHorizontal();
+
+                if (net.Role == NetworkRole.Host && !string.IsNullOrEmpty(net.ActiveRoomCode))
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("<b>Codigo de Sala:</b>", GUILayout.Width(115));
+                    GUILayout.TextField(net.ActiveRoomCode, 12);
+                    GUILayout.EndHorizontal();
+                }
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Codigo:", GUILayout.Width(52));
+                _roomCodeInput = GUILayout.TextField(_roomCodeInput, 12, GUILayout.Width(110)).ToUpperInvariant();
+                GUI.enabled = !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear Sala Online", GUILayout.Height(26)))
+                {
+                    SaveRelayDefaults(relayPort);
+                    net.StartOnlineHost(_relayHostInput.Trim(), relayPort);
+                }
+                if (GUILayout.Button("Unirse", GUILayout.Height(26)))
+                {
+                    SaveRelayDefaults(relayPort);
+                    net.ConnectOnlineRoom(_relayHostInput.Trim(), relayPort, _roomCodeInput);
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
             }
+            else
+            {
+                // Direct UDP or TCP LAN mode
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("IP:", GUILayout.Width(25));
+                _ipInput = GUILayout.TextField(_ipInput, 48, GUILayout.Width(165));
+                GUILayout.Label("Puerto:", GUILayout.Width(50));
+                _portInput = GUILayout.TextField(_portInput, 6, GUILayout.Width(70));
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                GUI.enabled = !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear Host", GUILayout.Height(26)))
+                {
+                    SaveConnDefaults(port, _connTab == 2);
+                    net.SetPreferredBackend(_connTab == 2 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    net.StartHost(port);
+                }
+                if (GUILayout.Button("Unirse (Cliente)", GUILayout.Height(26)))
+                {
+                    SaveConnDefaults(port, _connTab == 2);
+                    net.SetPreferredBackend(_connTab == 2 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    net.Connect(_ipInput.Trim(), port);
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+            }
+
+            GUILayout.Space(4);
+            GUILayout.BeginHorizontal();
             GUI.enabled = net.IsConnectedOrHosting;
-            if (GUILayout.Button("Desconectar", GUILayout.Height(28)))
+            if (GUILayout.Button("Desconectar", GUILayout.Height(24)))
             {
                 net.Shutdown();
             }
             if (net.Role == NetworkRole.Client)
             {
-                if (GUILayout.Button("Reconectar", GUILayout.Height(28)))
+                if (GUILayout.Button("Reconectar", GUILayout.Height(24)))
                 {
                     net.Reconnect();
                 }
@@ -349,7 +413,7 @@ namespace SlimeRancherMP.UI
             GUI.DragWindow(new Rect(0, 0, 10000, 24));
         }
 
-        private void SaveConnDefaults(int port)
+        private void SaveConnDefaults(int port, bool tcpMode)
         {
             if (Plugin.Instance == null) return;
             if (string.IsNullOrEmpty(Plugin.Instance.CliIpOverride))
@@ -360,6 +424,16 @@ namespace SlimeRancherMP.UI
             {
                 Plugin.Instance.DefaultPort.Value = port;
             }
+            Plugin.Instance.TransportMode.Value = tcpMode ? "TCP" : "UDP";
+            Plugin.Instance.Config.Save();
+        }
+
+        private void SaveRelayDefaults(int relayPort)
+        {
+            if (Plugin.Instance == null) return;
+            Plugin.Instance.RelayHost.Value = _relayHostInput.Trim();
+            Plugin.Instance.RelayPort.Value = relayPort;
+            Plugin.Instance.TransportMode.Value = "UDP";
             Plugin.Instance.Config.Save();
         }
 

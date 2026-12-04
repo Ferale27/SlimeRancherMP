@@ -1,4 +1,4 @@
-# Arquitectura Técnica de SlimeRancherMP (v0.3.0)
+# Arquitectura Técnica de SlimeRancherMP (v0.3.1)
 
 ## 1. Visión general ("La partida no es de nadie")
 
@@ -21,11 +21,12 @@ SlimeRancherMP/
 │   ├── SessionAuthority.cs            # Autoridad temporal, lista ordenada por JoinSeq para migración
 │   └── SceneRegistry.cs               # Caché de parcelas, silos, comederos, puertas, gordos y gadgets
 ├── Net/
-│   ├── PacketType.cs                  # Enum PacketType (1..41)
+│   ├── PacketType.cs                  # Enum PacketType (1..43)
 │   ├── NetPacket.cs                   # ProtocolVersion=3, PacketWriter con pooling (Rent/Dispose)
-│   ├── ITransport.cs                  # Interfaz de transporte (TCP LAN actual -> LiteNetLib UDP)
-│   ├── NetworkTransport.cs            # Implementación TCP length-prefixed de ITransport
-│   └── NetworkManager.cs              # Handshake con UUIDs, rechazo de versión, roster, ping, chat y routing
+│   ├── ITransport.cs                  # Interfaz de transporte (LiteNetLib UDP / TCP LAN)
+│   ├── LiteNetLibTransport.cs         # Transporte UDP con chunking, NAT punchthrough y relay fallback
+│   ├── NetworkTransport.cs            # Implementación TCP length-prefixed de ITransport (LAN)
+│   └── NetworkManager.cs              # Handshake con UUIDs, salas online/LAN, roster, ping y chat
 ├── Game/
 │   ├── WorldSyncController.cs         # Coordinador modular (~260 líneas) y guard reentrante de remoto
 │   ├── PuppetActor.cs                 # Interpolación de actores en Cliente y ownership de Vacpack
@@ -40,7 +41,12 @@ SlimeRancherMP/
 ├── Patches/
 │   └── GamePatches.cs                 # Parches Harmony (incluye bloqueo de freeze Time.timeScale en pausa MP)
 ├── UI/
-│   └── MultiplayerUI.cs               # Menú F10, chat Y, HUD, Reconectar y ventana Herramientas QA
+│   └── MultiplayerUI.cs               # Menú F10 (Sala Online / UDP / TCP), chat Y, HUD y QA
+├── RelayServer/
+│   ├── Program.cs                     # Servidor Rendezvous/NAT Punchthrough/Relay UDP (puerto 27016)
+│   └── build-relay.ps1                # Compilación standalone con csc.exe
+├── lib/
+│   └── LiteNetLib.dll                 # Embebido como recurso en SlimeRancherMP.dll
 └── docs/
     ├── ARCHITECTURE.md
     └── ROADMAP.md

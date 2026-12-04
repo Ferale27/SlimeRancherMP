@@ -33,7 +33,10 @@
   - `Game/Sync/*`: división de `WorldSyncController.cs` en `ActorSyncModule`, `RanchModule`, `WorldProgressModule`, `SaveSyncModule` (GZip en `ThreadPool`) y `PlayerProfileModule` (Vacpack/mejoras por `PlayerUUID`).
   - `ActorId` unificados en Cliente mediante `GameModel.InstantiateActor(long, ...)`.
   - Carga de regiones multi-jugador en Host (`RemoteRegionModule` + reparto justo por jugador en `ActorSyncModule`) para simular slimes, recursos y cajas allá donde explore cada jugador dentro del mismo `RegionSetId`.
-  - **Pendiente de capa de red avanzada para v0.3.1**: implementar `LiteNetLibTransport : ITransport` (UDP + código de sala / NAT punchthrough / relay).
+- **v0.3.1 (`ProtocolVersion = 3`) — Online Plug-and-Play + Ornamentos [COMPLETADO]**
+  - Transporte UDP `LiteNetLibTransport : ITransport` (`LiteNetLib.dll` embebida en `SlimeRancherMP.dll`): canales `ReliableOrdered`, `Sequenced` (`PlayerTransform`) y `Unreliable` (`ActorStateBatch`), con fragmentación automática para `WorldSaveData`.
+  - Conexión online por **Código de Sala**, **NAT Punchthrough** y **Relay UDP automático de respaldo** (`RelayServer/` autohospedable en puerto `27016`), manteniendo `UDP Directo` y `TCP LAN` en el menú `F10`.
+  - Sincronización de ornamentos (`Identifiable.IsOrnament`) preservando `_defaultUseGravity` en `PuppetActor`.
 - **v0.4.0 (`ProtocolVersion = 4`) — Capa 2: Persistencia y Continuidad**
   - Replicación P2P periódica del `.sav` con `SaveVersion` incremental en hilo secundario.
   - Migración de Host en caliente sin recargar escena.
