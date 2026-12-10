@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
 using MonomiPark.SlimeRancher.Regions;
 using SlimeRancherMP.Core;
 using SlimeRancherMP.Net;
@@ -11,9 +13,22 @@ namespace SlimeRancherMP.Game.Sync
     /// Keeps Regions around every remote player un-hibernated and un-proxied on the Host
     /// so world simulation (CellDirector, spawners, crops, slimes, crates) runs wherever
     /// any player explores within the active RegionSetId, not only near the Host.
+    /// For remote-only regions outside the Host's view, suppresses visual-only rendering
+    /// (MeshRenderer/SkinnedMeshRenderer/Light/ParticleSystem) while keeping colliders,
+    /// CellDirector, and RegionMembers active, and keeps the cheap distant proxyObj visible.
     /// </summary>
     public sealed class RemoteRegionModule
     {
+        private static readonly FieldInfo RegionNonProxyRefCountField = AccessTools.Field(typeof(Region), "nonProxyRefCount");
+        private static readonly FieldInfo RegionProxyObjField = AccessTools.Field(typeof(Region), "proxyObj");
+
+        private sealed class SuppressedVisuals
+        {
+            public readonly List<Renderer> Renderers = new List<Renderer>(64);
+            public readonly List<Light> Lights = new List<Light>(8);
+            public readonly List<ParticleSystem> Particles = new List<ParticleSystem>(16);
+        }
+
         private sealed class PeerRegionState
         {
             public Vector3 LastPos;
@@ -29,16 +44,230 @@ namespace SlimeRancherMP.Game.Sync
         private const float UpdateDistSqr = 25f; // 5m, matches RegionLoader.REGION_UPDATE_DIST
 
         private readonly Dictionary<int, PeerRegionState> _peerStates = new Dictionary<int, PeerRegionState>();
+        private readonly Dictionary<Region, int> _remoteProxyRefCounts = new Dictionary<Region, int>();
+        private readonly Dictionary<Region, SuppressedVisuals> _suppressedVisuals = new Dictionary<Region, SuppressedVisuals>();
         private readonly HashSet<int> _activePeersBuffer = new HashSet<int>();
         private readonly List<int> _removePeerIdsBuffer = new List<int>(8);
+        private readonly List<Region> _restoreRegionsScratch = new List<Region>(32);
         private List<Region> _loadRegionsBuffer = new List<Region>(16);
         private List<Region> _keepRegionsBuffer = new List<Region>(16);
 
         private RegionRegistry.RegionSetId _lastLocalSet = RegionRegistry.RegionSetId.UNSET;
         private float _nextTickTime;
 
+        public int SuppressedRegionCount { get { return _suppressedVisuals.Count; } }
+
+        private static int GetRegionNonProxyRefCount(Region r)
+        {
+            if (r == null || RegionNonProxyRefCountField == null) return 0;
+            try
+            {
+                object val = RegionNonProxyRefCountField.GetValue(r);
+                if (val is int) return (int)val;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static GameObject GetRegionProxyObj(Region r)
+        {
+            if (r == null || RegionProxyObjField == null) return null;
+            try
+            {
+                return RegionProxyObjField.GetValue(r) as GameObject;
+            }
+            catch { return null; }
+        }
+
+        private bool IsRemoteOnlyUnproxied(Region r)
+        {
+            if (r == null || !SessionAuthority.IsLocalAuthority) return false;
+            int remoteCount;
+            if (!_remoteProxyRefCounts.TryGetValue(r, out remoteCount) || remoteCount <= 0) return false;
+            int totalCount = GetRegionNonProxyRefCount(r);
+            return totalCount > 0 && totalCount <= remoteCount;
+        }
+
+        private void IncrementRemoteProxyRef(Region r)
+        {
+            if (r == null) return;
+            int count;
+            _remoteProxyRefCounts.TryGetValue(r, out count);
+            _remoteProxyRefCounts[r] = count + 1;
+        }
+
+        private int DecrementRemoteProxyRef(Region r)
+        {
+            if (r == null) return 0;
+            int count;
+            if (!_remoteProxyRefCounts.TryGetValue(r, out count)) return 0;
+            count--;
+            if (count <= 0)
+            {
+                _remoteProxyRefCounts.Remove(r);
+                return 0;
+            }
+            _remoteProxyRefCounts[r] = count;
+            return count;
+        }
+
+        public void OnRegionUnproxied(Region r)
+        {
+            if (r == null || !SessionAuthority.IsLocalAuthority) return;
+            if (IsRemoteOnlyUnproxied(r))
+            {
+                SuppressRegionVisuals(r);
+            }
+            else if (_suppressedVisuals.ContainsKey(r))
+            {
+                RestoreRegionVisuals(r, true);
+            }
+        }
+
+        public void OnRegionProxyRefChanged(Region r)
+        {
+            if (r == null || !SessionAuthority.IsLocalAuthority) return;
+            int totalCount = GetRegionNonProxyRefCount(r);
+            if (totalCount <= 0)
+            {
+                if (_suppressedVisuals.ContainsKey(r))
+                {
+                    RestoreRegionVisuals(r, false);
+                }
+                return;
+            }
+
+            if (IsRemoteOnlyUnproxied(r))
+            {
+                if (!_suppressedVisuals.ContainsKey(r))
+                {
+                    SuppressRegionVisuals(r);
+                }
+            }
+            else if (_suppressedVisuals.ContainsKey(r))
+            {
+                RestoreRegionVisuals(r, true);
+            }
+        }
+
+        public void OnRegionSetDeactivated(Region r)
+        {
+            if (r == null) return;
+            _remoteProxyRefCounts.Remove(r);
+            if (_suppressedVisuals.ContainsKey(r))
+            {
+                RestoreRegionVisuals(r, false);
+            }
+        }
+
+        private void SuppressRegionVisuals(Region r)
+        {
+            if (r == null || r.root == null || _suppressedVisuals.ContainsKey(r)) return;
+
+            SuppressedVisuals sv = new SuppressedVisuals();
+
+            Renderer[] renderers = r.root.GetComponentsInChildren<Renderer>(false);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer rend = renderers[i];
+                if (rend == null || !rend.enabled) continue;
+                if (rend.GetComponentInParent<Identifiable>() != null) continue;
+                if (rend.GetComponentInParent<RemotePlayerAvatar>() != null) continue;
+                rend.enabled = false;
+                sv.Renderers.Add(rend);
+            }
+
+            Light[] lights = r.root.GetComponentsInChildren<Light>(false);
+            for (int i = 0; i < lights.Length; i++)
+            {
+                Light lt = lights[i];
+                if (lt == null || !lt.enabled) continue;
+                lt.enabled = false;
+                sv.Lights.Add(lt);
+            }
+
+            ParticleSystem[] particles = r.root.GetComponentsInChildren<ParticleSystem>(false);
+            for (int i = 0; i < particles.Length; i++)
+            {
+                ParticleSystem ps = particles[i];
+                if (ps == null) continue;
+                ParticleSystem.EmissionModule em = ps.emission;
+                if (em.enabled)
+                {
+                    em.enabled = false;
+                    ps.Pause(false);
+                    sv.Particles.Add(ps);
+                }
+            }
+
+            _suppressedVisuals[r] = sv;
+
+            // Keep distant low-poly proxy mesh visible to Host so there is no visual hole on the horizon
+            GameObject proxyObj = GetRegionProxyObj(r);
+            if (proxyObj != null && !proxyObj.activeSelf)
+            {
+                proxyObj.SetActive(true);
+            }
+        }
+
+        private void RestoreRegionVisuals(Region r, bool hideProxyObj)
+        {
+            SuppressedVisuals sv;
+            if (r == null || !_suppressedVisuals.TryGetValue(r, out sv)) return;
+            _suppressedVisuals.Remove(r);
+
+            for (int i = 0; i < sv.Renderers.Count; i++)
+            {
+                Renderer rend = sv.Renderers[i];
+                if (rend != null) rend.enabled = true;
+            }
+            for (int i = 0; i < sv.Lights.Count; i++)
+            {
+                Light lt = sv.Lights[i];
+                if (lt != null) lt.enabled = true;
+            }
+            for (int i = 0; i < sv.Particles.Count; i++)
+            {
+                ParticleSystem ps = sv.Particles[i];
+                if (ps != null)
+                {
+                    ParticleSystem.EmissionModule em = ps.emission;
+                    em.enabled = true;
+                    if (ps.gameObject.activeInHierarchy) ps.Play(false);
+                }
+            }
+
+            if (hideProxyObj && !r.Proxied)
+            {
+                GameObject proxyObj = GetRegionProxyObj(r);
+                if (proxyObj != null && proxyObj.activeSelf)
+                {
+                    proxyObj.SetActive(false);
+                }
+            }
+        }
+
+        private void RestoreAllSuppressedVisuals()
+        {
+            if (_suppressedVisuals.Count == 0) return;
+            _restoreRegionsScratch.Clear();
+            foreach (Region r in _suppressedVisuals.Keys)
+            {
+                _restoreRegionsScratch.Add(r);
+            }
+            for (int i = 0; i < _restoreRegionsScratch.Count; i++)
+            {
+                RestoreRegionVisuals(_restoreRegionsScratch[i], true);
+            }
+            _restoreRegionsScratch.Clear();
+            _suppressedVisuals.Clear();
+        }
+
         public void Reset()
         {
+            RestoreAllSuppressedVisuals();
+            _remoteProxyRefCounts.Clear();
+
             bool canRelease = WorldSyncController.IsInWorld()
                 && SceneContext.Instance != null
                 && SceneContext.Instance.RegionRegistry != null;
@@ -102,6 +331,8 @@ namespace SlimeRancherMP.Game.Sync
             // on the previous set, resetting all refCounts to 0. Clear tracked lists without decrementing.
             if (localSet != _lastLocalSet)
             {
+                RestoreAllSuppressedVisuals();
+                _remoteProxyRefCounts.Clear();
                 foreach (KeyValuePair<int, PeerRegionState> kv in _peerStates)
                 {
                     kv.Value.NonHibernated.Clear();
@@ -227,8 +458,18 @@ namespace SlimeRancherMP.Game.Sync
                 }
                 if (_keepRegionsBuffer == null || !_keepRegionsBuffer.Contains(r))
                 {
-                    if (isHibernate) r.RemoveNonHibernateReference();
-                    else r.RemoveNonProxiedReference();
+                    if (isHibernate)
+                    {
+                        r.RemoveNonHibernateReference();
+                    }
+                    else
+                    {
+                        if (DecrementRemoteProxyRef(r) <= 0)
+                        {
+                            RestoreRegionVisuals(r, false);
+                        }
+                        r.RemoveNonProxiedReference();
+                    }
                     tracked.RemoveAt(i);
                 }
             }
@@ -240,14 +481,21 @@ namespace SlimeRancherMP.Game.Sync
                 if (r == null || r.setId != setId) continue;
                 if (!tracked.Contains(r))
                 {
-                    if (isHibernate) r.AddNonHibernateReference();
-                    else r.AddNonProxiedReference();
+                    if (isHibernate)
+                    {
+                        r.AddNonHibernateReference();
+                    }
+                    else
+                    {
+                        IncrementRemoteProxyRef(r);
+                        r.AddNonProxiedReference();
+                    }
                     tracked.Add(r);
                 }
             }
         }
 
-        private static void ReleaseStateReferences(PeerRegionState state, RegionRegistry.RegionSetId expectedSet)
+        private void ReleaseStateReferences(PeerRegionState state, RegionRegistry.RegionSetId expectedSet)
         {
             for (int i = state.NonHibernated.Count - 1; i >= 0; i--)
             {
@@ -264,6 +512,10 @@ namespace SlimeRancherMP.Game.Sync
                 Region r = state.NonProxied[i];
                 if (r != null && r.setId == expectedSet)
                 {
+                    if (DecrementRemoteProxyRef(r) <= 0)
+                    {
+                        RestoreRegionVisuals(r, false);
+                    }
                     r.RemoveNonProxiedReference();
                 }
             }

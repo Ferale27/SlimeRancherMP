@@ -1,3 +1,6 @@
+using System;
+using System.Reflection;
+using MonomiPark.SlimeRancher;
 using MonomiPark.SlimeRancher.DataModel;
 using MonomiPark.SlimeRancher.Regions;
 using SlimeRancherMP.Core;
@@ -19,6 +22,9 @@ namespace SlimeRancherMP.Game
         public const string RemoteGameName = "__SRMP_REMOTE_GAME__";
         public const string RemoteSaveName = "__SRMP_REMOTE__";
         public const string RemoteGameId = "__SRMP_REMOTE_ID__";
+
+        private static readonly FieldInfo AutoSaveCurrentGameIdField =
+            typeof(AutoSaveDirector).GetField("currentGameId", BindingFlags.Instance | BindingFlags.NonPublic);
 
         private static int _applyingRemoteDepth;
         public static bool IsApplyingRemote { get { return _applyingRemoteDepth > 0; } }
@@ -63,6 +69,86 @@ namespace SlimeRancherMP.Game
             {
                 Instance.IsClientWorldReady = false;
             }
+        }
+
+        public static void ClearPendingRemoteSave()
+        {
+            PendingRemoteSaveBytes = null;
+        }
+
+        public static bool IsLoadedFromRemoteMemory(AutoSaveDirector asd)
+        {
+            if (asd == null) return false;
+            if (AutoSaveCurrentGameIdField != null)
+            {
+                string curId = AutoSaveCurrentGameIdField.GetValue(asd) as string;
+                if (string.Equals(curId, RemoteGameId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            if (asd.SavedGame != null && asd.SavedGame.GameState != null)
+            {
+                string gameName = asd.SavedGame.GameState.gameName;
+                if (string.Equals(gameName, RemoteGameName, StringComparison.Ordinal)
+                    || string.Equals(gameName, RemoteSaveName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Re-binds an in-memory loaded SavedGame (from host migration or cloud download)
+        /// to a real local save slot (SRMP_&lt;ShortWorldId&gt;) so autosaves and Save &amp; Quit persist to disk.
+        /// </summary>
+        public static string RebindLoadedSaveToLocalSlot(WorldMetadata meta)
+        {
+            string shortId = (meta != null && !string.IsNullOrEmpty(meta.ShortWorldId))
+                ? meta.ShortWorldId
+                : "World";
+            string localSlotName = "SRMP_" + shortId;
+
+            AutoSaveDirector asd = (GameContext.Instance != null) ? GameContext.Instance.AutoSaveDirector : null;
+            string boundDisplayName = string.Empty;
+            if (asd != null)
+            {
+                if (asd.SavedGame != null && asd.SavedGame.GameState != null)
+                {
+                    asd.SavedGame.GameState.gameName = localSlotName;
+
+                    string curDisplay = asd.SavedGame.GameState.displayName;
+                    if (string.IsNullOrEmpty(curDisplay)
+                        || string.Equals(curDisplay, RemoteGameName, StringComparison.Ordinal)
+                        || string.Equals(curDisplay, RemoteSaveName, StringComparison.Ordinal))
+                    {
+                        curDisplay = "MP " + shortId;
+                    }
+                    else if (!asd.GameExists(localSlotName) && !asd.DisplayNameAvailable(curDisplay))
+                    {
+                        string tagged = curDisplay + " (MP " + shortId + ")";
+                        curDisplay = tagged;
+                    }
+                    asd.SavedGame.GameState.displayName = curDisplay;
+                    boundDisplayName = curDisplay;
+                }
+
+                if (AutoSaveCurrentGameIdField != null)
+                {
+                    string curId = AutoSaveCurrentGameIdField.GetValue(asd) as string;
+                    if (string.Equals(curId, RemoteGameId, StringComparison.Ordinal))
+                    {
+                        AutoSaveCurrentGameIdField.SetValue(asd, null);
+                    }
+                }
+            }
+
+            CurrentLocalSaveKey = localSlotName;
+            Plugin.Log.LogInfo(string.Format(
+                "[SRMP] Slot de guardado local vinculado a '{0}' (display: '{1}').",
+                localSlotName, boundDisplayName));
+            return localSlotName;
         }
 
         public static void DestroyTempClientObject(GameObject obj)
@@ -183,12 +269,21 @@ namespace SlimeRancherMP.Game
             if (Instance == this) Instance = null;
         }
 
+        public static bool IsLoadingWorld()
+        {
+            return GameContext.Instance != null
+                && GameContext.Instance.AutoSaveDirector != null
+                && GameContext.Instance.AutoSaveDirector.IsLoadingGame();
+        }
+
         public static bool IsInWorld()
         {
-            return !Levels.isSpecial()
-                && SceneContext.Instance != null
+            if (Levels.isSpecial() || IsLoadingWorld()) return false;
+            return SceneContext.Instance != null
                 && SceneContext.Instance.Player != null
-                && SceneContext.Instance.GameModel != null;
+                && SceneContext.Instance.GameModel != null
+                && SceneContext.Instance.GameModel.GetWorldModel() != null
+                && SceneContext.Instance.GameModel.GetPlayerModel() != null;
         }
 
         public static bool IsCrateIdent(Identifiable.Id id)
@@ -253,11 +348,18 @@ namespace SlimeRancherMP.Game
                 return;
             }
 
+            if (SessionAuthority.IsClientMode && !IsClientWorldReady)
+            {
+                return;
+            }
+
             _wasInWorld = true;
 
-            if (SessionAuthority.IsClientMode && IsClientWorldReady && _profiles.HasPendingProfile)
+            if (SessionAuthority.IsClientMode && IsClientWorldReady)
             {
-                _profiles.ApplyPendingProfileIfAny();
+                if (_profiles.HasPendingProfile) _profiles.ApplyPendingProfileIfAny();
+                if (_progress.HasPendingWorldModel) _progress.ApplyPendingWorldModelIfAny();
+                if (_progress.HasPendingExchange) _progress.ApplyPendingExchangeIfAny();
             }
 
             // Keep simulation running even if a player opens the Escape pause menu
@@ -281,7 +383,7 @@ namespace SlimeRancherMP.Game
                 SendLocalPlayerTransform(net);
             }
 
-            _saves.Tick(net);
+            _saves.Tick(net, _profiles);
             _regions.Tick(net, now);
             _actors.Tick(net, now);
             _progress.Tick(net, now);
@@ -347,8 +449,55 @@ namespace SlimeRancherMP.Game
             if (SessionAuthority.IsLocalAuthority && !string.IsNullOrEmpty(CurrentLocalSaveKey))
             {
                 _profiles.SaveSidecarForSave(CurrentLocalSaveKey);
+                NetworkManager net = NetworkManager.Instance;
+                bool hasPeers = net != null && net.PlayerCount > 1;
+                bool cloudEnabled = SessionIdentity.CurrentWorld != null && SessionIdentity.CurrentWorld.CloudSyncEnabled;
+                if (hasPeers || cloudEnabled)
+                {
+                    _saves.BroadcastWorldReplicaAsync(_profiles, false);
+                }
             }
         }
+
+        public void TriggerManualCloudUpload()
+        {
+            if (SessionAuthority.IsLocalAuthority && IsInWorld())
+            {
+                _saves.BroadcastWorldReplicaAsync(_profiles, true);
+            }
+        }
+
+        public void TriggerManualCloudDownload()
+        {
+            if (Plugin.Instance == null || SessionIdentity.CurrentWorld == null) return;
+            CloudSyncClient.DownloadLatestAsync(Plugin.Instance.CloudSyncUrl.Value, SessionIdentity.CurrentWorld);
+        }
+
+        public void PromoteClientWorldToAuthority()
+        {
+            PendingRemoteSaveBytes = null;
+            IsClientWorldReady = false;
+            IsClientExpelling = false;
+            LastClientExpelledObj = null;
+
+            _actors.PromoteClientActorsToHostAuthority();
+            _regions.Reset();
+            _progress.Reset();
+            SceneRegistry.RebuildNow();
+
+            WorldMetadata meta = SessionIdentity.CurrentWorld ?? WorldMetadata.CreateNew(false);
+            meta.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
+            RebindLoadedSaveToLocalSlot(meta);
+            _profiles.CaptureHostProfileIntoCache();
+            _profiles.SaveSidecarForSave(CurrentLocalSaveKey);
+        }
+
+        public void SendWorldModelToPeer(int peerId)
+        {
+            _progress.SendWorldModelToPeer(NetworkManager.Instance, peerId);
+        }
+
+        public int LastReplicatedSaveVersion { get { return _saves.LastReplicatedSaveVersion; } }
 
         public WorldMetadata LoadHostSidecarForCurrentSave()
         {
@@ -364,6 +513,7 @@ namespace SlimeRancherMP.Game
         {
             _saves.SendWorldSaveToPeer(peerId, _actors);
             _profiles.SendSavedProfileToPeerIfExists(peerId, peerUuid);
+            _progress.SendWorldModelToPeer(NetworkManager.Instance, peerId);
         }
 
         public void OnLocalGameLoaded()
@@ -376,10 +526,11 @@ namespace SlimeRancherMP.Game
             if (SessionAuthority.IsClientMode)
             {
                 IsClientWorldReady = true;
-                ActorSyncModule.BumpClientNextActorId();
                 _actors.IndexLoadedClientActors();
                 net.EnsureAllAvatars();
                 _profiles.ApplyPendingProfileIfAny();
+                _progress.ApplyPendingWorldModelIfAny();
+                _progress.ApplyPendingExchangeIfAny();
                 net.AddSystemChat("Mundo sincronizado correctamente.");
                 Plugin.Log.LogInfo("[SRMP] Cliente cargo partida remota. Actores indexados: " + _actors.IndexedRemoteActorCount);
             }
@@ -390,6 +541,7 @@ namespace SlimeRancherMP.Game
                     WorldMetadata loadedMeta = _profiles.LoadSidecarForSave(CurrentLocalSaveKey);
                     if (loadedMeta != null)
                     {
+                        _profiles.ApplyHostProfileIfSwitched(loadedMeta);
                         SessionAuthority.UpdateWorldMetadata(loadedMeta);
                     }
                     else
@@ -431,6 +583,9 @@ namespace SlimeRancherMP.Game
             _actors.ReleaseOwnershipsForPeer(peerId);
             _regions.ReleasePeer(peerId);
         }
+        public void OnHostRegionUnproxied(Region region) { _regions.OnRegionUnproxied(region); }
+        public void OnHostRegionProxyRefChanged(Region region) { _regions.OnRegionProxyRefChanged(region); }
+        public void OnHostRegionSetDeactivated(Region region) { _regions.OnRegionSetDeactivated(region); }
         public void ClaimActorOwnership(long hostActorId) { _actors.ClaimActorOwnership(hostActorId); }
         public void SendOwnedActorUpdate(long hostActorId, Vector3 pos, Quaternion rot) { _actors.SendOwnedActorUpdate(hostActorId, pos, rot); }
         public void ReleaseActorOwnership(long hostActorId, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.ReleaseActorOwnership(hostActorId, pos, rot, vel); }
@@ -465,13 +620,15 @@ namespace SlimeRancherMP.Game
         public void NotifyLocalSwitchStateChanged(string switchId, SwitchHandler.State state, bool immediate) { _progress.NotifyLocalSwitchStateChanged(switchId, state, immediate); }
         public void NotifyLocalOasisLive(string oasisId) { _progress.NotifyLocalOasisLive(oasisId); }
         public void NotifyLocalFastForward(double until) { _progress.NotifyLocalFastForward(until); }
+        public void NotifyHostExchangeChanged() { _progress.NotifyHostExchangeChanged(); }
+        public void RequestSelectDailyOffer(string rancherId, bool isFirstOffer) { _progress.RequestSelectDailyOffer(rancherId, isFirstOffer); }
 
         public void HandleWorldPacket(PacketType type, int senderPeerId, PacketReader pr, byte[] rawPayload)
         {
             NetworkManager net = NetworkManager.Instance;
             if (net == null) return;
 
-            if (_saves.HandlePacket(type, pr, _actors)) return;
+            if (_saves.HandlePacket(type, pr, _actors, _profiles)) return;
             if (_actors.HandlePacket(type, senderPeerId, pr)) return;
             if (_ranch.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;
             if (_progress.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;

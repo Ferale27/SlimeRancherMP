@@ -27,6 +27,8 @@ namespace SlimeRancherMP.Net
         public const byte MsgDisconnectRelayPeer = 12;
         public const byte MsgRoomClosed = 13;
         public const byte MsgHeartbeat = 14;
+        public const byte MsgClaimRoomHost = 15;
+        public const byte MsgHostMigrated = 16;
     }
 
     /// <summary>
@@ -274,6 +276,80 @@ namespace SlimeRancherMP.Net
                 Stop();
                 return false;
             }
+        }
+
+        public bool PromoteClientToOnlineHost(string roomCode, out string error)
+        {
+            error = null;
+            string code = (roomCode ?? _roomCode ?? "").Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(code))
+            {
+                error = "Codigo de sala vacio para migracion.";
+                return false;
+            }
+
+            if (_directServerPeer != null && _net != null)
+            {
+                try { _net.DisconnectPeer(_directServerPeer); }
+                catch { }
+                _directServerPeer = null;
+            }
+
+            _peersById.Clear();
+            _netPeerIdToSrmpId.Clear();
+            _relayedPeerIds.Clear();
+            _chunkAssemblies.Clear();
+            _nextPeerId = 2;
+            _onlineMode = true;
+            _roomCode = code;
+            _usingRelayFallback = false;
+            _clientAwaitingPunch = false;
+            _clientPunchSent = false;
+            Role = NetworkRole.Host;
+
+            if (_net == null || !_net.IsRunning)
+            {
+                try
+                {
+                    ConfigureNetManager();
+                    if (!_net.Start(0))
+                    {
+                        error = "No se pudo abrir socket UDP para migracion.";
+                        Stop();
+                        return false;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    Stop();
+                    return false;
+                }
+            }
+
+            if (_relayPeer != null && _relayPeer.ConnectionState == ConnectionState.Connected)
+            {
+                NetDataWriter w = new NetDataWriter();
+                w.Put(RelayProtocol.MsgClaimRoomHost);
+                w.Put(_roomCode);
+                _relayPeer.Send(w, DeliveryMethod.ReliableOrdered);
+                return true;
+            }
+
+            if (_relayEndPoint == null && !string.IsNullOrEmpty(_relayHost))
+            {
+                try { _relayEndPoint = ResolveEndPoint(_relayHost, _relayPort > 0 ? _relayPort : 27016); }
+                catch (Exception ex) { error = ex.Message; return false; }
+            }
+
+            if (_relayEndPoint != null)
+            {
+                _relayPeer = _net.Connect(_relayEndPoint, RelayProtocol.RelayConnectionKey);
+                return _relayPeer != null;
+            }
+
+            error = "Sin endpoint de relay para reclamar sala.";
+            return false;
         }
 
         public void Stop()
@@ -638,7 +714,7 @@ namespace SlimeRancherMP.Net
             if (Role == NetworkRole.Host)
             {
                 NetDataWriter w = new NetDataWriter();
-                w.Put(RelayProtocol.MsgCreateRoom);
+                w.Put(string.IsNullOrEmpty(_roomCode) ? RelayProtocol.MsgCreateRoom : RelayProtocol.MsgClaimRoomHost);
                 w.Put(_roomCode ?? "");
                 relayPeer.Send(w, DeliveryMethod.ReliableOrdered);
             }
@@ -858,6 +934,58 @@ namespace SlimeRancherMP.Net
                             Kind = TransportEvent.EventKind.ClientDisconnected,
                             Message = "El Host cerro la sala."
                         });
+                    }
+                    break;
+
+                case RelayProtocol.MsgHostMigrated:
+                    if (Role == NetworkRole.Client)
+                    {
+                        bool hasNewHost = reader.GetBool();
+                        string code = reader.GetString();
+                        if (!hasNewHost)
+                        {
+                            if (_directServerPeer != null && _net != null)
+                            {
+                                try { _net.DisconnectPeer(_directServerPeer); }
+                                catch { }
+                                _directServerPeer = null;
+                            }
+                            _usingRelayFallback = false;
+                            _clientAwaitingPunch = false;
+                            _clientPunchSent = false;
+                            _events.Enqueue(new TransportEvent
+                            {
+                                Kind = TransportEvent.EventKind.HostMigrated,
+                                PeerId = 0,
+                                Message = code
+                            });
+                        }
+                        else
+                        {
+                            int clientId = reader.AvailableBytes >= 4 ? reader.GetInt() : _myRelayClientId;
+                            _roomCode = code;
+                            _myRelayClientId = clientId;
+                            if (_directServerPeer != null && _net != null)
+                            {
+                                try { _net.DisconnectPeer(_directServerPeer); }
+                                catch { }
+                                _directServerPeer = null;
+                            }
+                            _usingRelayFallback = false;
+                            _clientAwaitingPunch = true;
+                            _clientPunchSent = false;
+                            _punchStartTime = UnityEngine.Time.realtimeSinceStartup;
+                            if (_net != null && _relayEndPoint != null)
+                            {
+                                _net.NatPunchModule.SendNatIntroduceRequest(_relayEndPoint, "C:" + _roomCode + ":" + _myRelayClientId);
+                            }
+                            _events.Enqueue(new TransportEvent
+                            {
+                                Kind = TransportEvent.EventKind.HostMigrated,
+                                PeerId = 1,
+                                Message = code
+                            });
+                        }
                     }
                     break;
             }

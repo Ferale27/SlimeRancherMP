@@ -20,28 +20,64 @@ namespace SlimeRancherMP.Game.Sync
     {
         private struct PendingSaveSend
         {
-            public int PeerId;
+            public int PeerId; // -1 = broadcast WorldReplicaSync; >= 0 = unicast WorldSaveData
+            public PacketType PacketKind;
             public byte[] Payload;
             public int SaveVersion;
             public int CompressedKb;
             public int RawKb;
         }
 
+        private const float PeriodicReplicaIntervalSeconds = 90f;
+
         private readonly List<ActorModel> _snapshotActorsBuffer = new List<ActorModel>(160);
         private readonly object _pendingSendLock = new object();
         private readonly Queue<PendingSaveSend> _pendingSends = new Queue<PendingSaveSend>();
+        private byte[] _pendingImportedSrmp;
+        private float _nextReplicaBroadcastTime;
+        private bool _replicaJobRunning;
+
+        public int LastReplicatedSaveVersion { get; private set; }
 
         public void Reset()
         {
             lock (_pendingSendLock)
             {
                 _pendingSends.Clear();
+                _pendingImportedSrmp = null;
+                _replicaJobRunning = false;
             }
+            _nextReplicaBroadcastTime = 0f;
+            LastReplicatedSaveVersion = 0;
         }
 
-        public void Tick(NetworkManager net)
+        public void Tick(NetworkManager net, PlayerProfileModule profiles)
         {
-            if (net == null || !SessionAuthority.IsLocalAuthority) return;
+            if (net == null) return;
+
+            byte[] importedSrmp = null;
+            lock (_pendingSendLock)
+            {
+                if (_pendingImportedSrmp != null)
+                {
+                    importedSrmp = _pendingImportedSrmp;
+                    _pendingImportedSrmp = null;
+                }
+            }
+            if (importedSrmp != null && profiles != null)
+            {
+                profiles.ImportSidecarBytes(importedSrmp);
+            }
+
+            // Poll async cloud sync completion on main thread
+            CloudSyncClient.CloudResult cloudRes = CloudSyncClient.DequeueResult();
+            if (cloudRes != null)
+            {
+                HandleCloudResult(net, profiles, cloudRes);
+            }
+
+            if (!SessionAuthority.IsLocalAuthority) return;
+
             while (true)
             {
                 PendingSaveSend pending;
@@ -51,10 +87,209 @@ namespace SlimeRancherMP.Game.Sync
                     pending = _pendingSends.Dequeue();
                 }
 
-                net.SendToPeer(pending.PeerId, PacketType.WorldSaveData, pending.Payload);
-                Plugin.Log.LogInfo(string.Format(
-                    "[SRMP] Partida enviada a peer #{0} (v{1}, {2} KB comprimido / {3} KB raw).",
-                    pending.PeerId, pending.SaveVersion, pending.CompressedKb, pending.RawKb));
+                if (pending.PeerId < 0)
+                {
+                    net.SendReliable(pending.PacketKind, pending.Payload, -1);
+                    Plugin.Log.LogInfo(string.Format(
+                        "[SRMP] Replica P2P enviada (v{0}, {1} KB comprimido / {2} KB raw).",
+                        pending.SaveVersion, pending.CompressedKb, pending.RawKb));
+                }
+                else
+                {
+                    net.SendToPeer(pending.PeerId, pending.PacketKind, pending.Payload);
+                    Plugin.Log.LogInfo(string.Format(
+                        "[SRMP] Partida enviada a peer #{0} (v{1}, {2} KB comprimido / {3} KB raw).",
+                        pending.PeerId, pending.SaveVersion, pending.CompressedKb, pending.RawKb));
+                }
+            }
+
+            float now = Time.realtimeSinceStartup;
+            if (_nextReplicaBroadcastTime <= 0f)
+            {
+                _nextReplicaBroadcastTime = now + PeriodicReplicaIntervalSeconds;
+            }
+            else if (now >= _nextReplicaBroadcastTime && net.PlayerCount > 1 && WorldSyncController.IsInWorld())
+            {
+                _nextReplicaBroadcastTime = now + PeriodicReplicaIntervalSeconds;
+                BroadcastWorldReplicaAsync(profiles, false);
+            }
+        }
+
+        private void HandleCloudResult(NetworkManager net, PlayerProfileModule profiles, CloudSyncClient.CloudResult res)
+        {
+            if (res.IsUpload)
+            {
+                if (res.Success && SessionIdentity.CurrentWorld != null)
+                {
+                    SessionIdentity.CurrentWorld.BaseCloudVersion = res.RemoteVersion;
+                    if (WorldSyncController.Instance != null)
+                    {
+                        WorldSyncController.Instance.SaveHostSidecarNow();
+                    }
+                    net.AddSystemChat("Nube actualizada a v" + res.RemoteVersion + ".");
+                }
+                else if (res.Conflict)
+                {
+                    net.AddSystemChat("CONFLICTO en nube: version remota v" + res.RemoteVersion + ". Descarga antes de sobrescribir.");
+                }
+                else
+                {
+                    Plugin.Log.LogWarning("[SRMP] " + res.Message);
+                }
+            }
+            else if (res.Success && res.SavGzBytes != null && res.SavGzBytes.Length > 0)
+            {
+                try
+                {
+                    byte[] rawSav = DecompressBytes(res.SavGzBytes);
+                    byte[] rawSrmp = (res.SrmpGzBytes != null && res.SrmpGzBytes.Length > 0) ? DecompressBytes(res.SrmpGzBytes) : null;
+                    WorldMetadata meta = SessionIdentity.CurrentWorld;
+                    if (rawSrmp != null && profiles != null)
+                    {
+                        WorldMetadata imported = profiles.ImportSidecarBytes(rawSrmp);
+                        if (imported != null)
+                        {
+                            imported.BaseCloudVersion = res.RemoteVersion;
+                            imported.SaveVersion = Math.Max(imported.SaveVersion, res.RemoteVersion);
+                            SessionAuthority.UpdateWorldMetadata(imported);
+                            meta = imported;
+                        }
+                    }
+                    else if (meta != null)
+                    {
+                        meta.BaseCloudVersion = res.RemoteVersion;
+                        meta.SaveVersion = Math.Max(meta.SaveVersion, res.RemoteVersion);
+                    }
+
+                    if (meta != null)
+                    {
+                        WriteReplicaToDiskAsync(meta.WorldUUID, rawSav, rawSrmp);
+                    }
+
+                    WorldSyncController.SetPendingRemoteSave(rawSav);
+                    net.AddSystemChat("Mundo descargado de la nube (v" + res.RemoteVersion + "). Cargando...");
+                    if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null)
+                    {
+                        GameContext.Instance.AutoSaveDirector.BeginLoad(
+                            WorldSyncController.RemoteGameName,
+                            WorldSyncController.RemoteSaveName,
+                            delegate ()
+                            {
+                                net.AddSystemChat("Error al cargar el mundo descargado de la nube.");
+                            });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[SRMP] Error aplicando mundo de nube: " + ex.Message);
+                }
+            }
+            else if (!string.IsNullOrEmpty(res.Message))
+            {
+                net.AddSystemChat(res.Message);
+            }
+        }
+
+        public void BroadcastWorldReplicaAsync(PlayerProfileModule profiles, bool alsoUploadCloud)
+        {
+            NetworkManager net = NetworkManager.Instance;
+            if (net == null || !SessionAuthority.IsLocalAuthority || !WorldSyncController.IsInWorld()) return;
+            if (GameContext.Instance == null || GameContext.Instance.AutoSaveDirector == null) return;
+            SavedGame sg = GameContext.Instance.AutoSaveDirector.SavedGame;
+            if (sg == null) return;
+
+            lock (_pendingSendLock)
+            {
+                if (_replicaJobRunning) return;
+                _replicaJobRunning = true;
+            }
+
+            try
+            {
+                WorldMetadata meta = SessionIdentity.CurrentWorld ?? new WorldMetadata();
+                meta.SaveVersion++;
+                meta.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
+
+                // Pull() must run on Unity main thread; GZip and network framing run on ThreadPool
+                sg.Pull(SceneContext.Instance.GameModel);
+                byte[] rawSav;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    sg.Save(ms);
+                    rawSav = ms.ToArray();
+                }
+
+                byte[] rawSrmp = profiles != null ? profiles.SerializeSidecarBytes(meta) : new byte[0];
+
+                string worldUuid = meta.WorldUUID ?? string.Empty;
+                string worldToken = meta.WorldToken ?? string.Empty;
+                int saveVersion = meta.SaveVersion;
+                int baseCloudVersion = meta.BaseCloudVersion;
+                bool cloudEnabled = meta.CloudSyncEnabled;
+                string lastHostUuid = meta.LastHostPlayerUuid ?? string.Empty;
+                bool shouldBroadcast = net.PlayerCount > 1;
+                string cloudUrl = (Plugin.Instance != null) ? Plugin.Instance.CloudSyncUrl.Value : string.Empty;
+                bool triggerCloud = (alsoUploadCloud || cloudEnabled) && !string.IsNullOrEmpty(cloudUrl);
+
+                ThreadPool.QueueUserWorkItem(delegate (object state)
+                {
+                    try
+                    {
+                        byte[] savGz = CompressBytes(rawSav);
+                        byte[] srmpGz = rawSrmp.Length > 0 ? CompressBytes(rawSrmp) : new byte[0];
+
+                        if (shouldBroadcast)
+                        {
+                            byte[] payload;
+                            using (PacketWriter pw = PacketWriter.Rent())
+                            {
+                                pw.WriteString(worldUuid);
+                                pw.WriteString(worldToken);
+                                pw.WriteInt32(saveVersion);
+                                pw.WriteInt32(baseCloudVersion);
+                                pw.WriteBool(cloudEnabled);
+                                pw.WriteString(lastHostUuid);
+                                pw.WriteBytes(savGz);
+                                pw.WriteBytes(srmpGz);
+                                payload = pw.ToArray();
+                            }
+
+                            lock (_pendingSendLock)
+                            {
+                                _pendingSends.Enqueue(new PendingSaveSend
+                                {
+                                    PeerId = -1,
+                                    PacketKind = PacketType.WorldReplicaSync,
+                                    Payload = payload,
+                                    SaveVersion = saveVersion,
+                                    CompressedKb = (savGz.Length + srmpGz.Length) / 1024,
+                                    RawKb = (rawSav.Length + rawSrmp.Length) / 1024
+                                });
+                            }
+                        }
+
+                        if (triggerCloud && meta != null)
+                        {
+                            CloudSyncClient.UploadWorldAsync(cloudUrl, meta, savGz, srmpGz);
+                        }
+                    }
+                    catch (Exception bgEx)
+                    {
+                        Plugin.Log.LogWarning("[SRMP] Error preparando replica P2P/nube: " + bgEx.Message);
+                    }
+                    finally
+                    {
+                        lock (_pendingSendLock)
+                        {
+                            _replicaJobRunning = false;
+                        }
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                lock (_pendingSendLock) { _replicaJobRunning = false; }
+                Plugin.Log.LogWarning("[SRMP] Error en Pull() para replica P2P: " + ex.Message);
             }
         }
 
@@ -106,6 +341,7 @@ namespace SlimeRancherMP.Game.Sync
                             _pendingSends.Enqueue(new PendingSaveSend
                             {
                                 PeerId = peerId,
+                                PacketKind = PacketType.WorldSaveData,
                                 Payload = payload,
                                 SaveVersion = saveVersion,
                                 CompressedKb = compressed.Length / 1024,
@@ -187,7 +423,7 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
-        public bool HandlePacket(PacketType type, PacketReader pr, ActorSyncModule actors)
+        public bool HandlePacket(PacketType type, PacketReader pr, ActorSyncModule actors, PlayerProfileModule profiles)
         {
             if (type == PacketType.WorldSaveData)
             {
@@ -205,7 +441,96 @@ namespace SlimeRancherMP.Game.Sync
                 }
                 return true;
             }
+            if (type == PacketType.WorldReplicaSync)
+            {
+                if (SessionAuthority.IsClientMode)
+                {
+                    ApplyWorldReplicaSync(pr, profiles);
+                }
+                return true;
+            }
             return false;
+        }
+
+        private void ApplyWorldReplicaSync(PacketReader pr, PlayerProfileModule profiles)
+        {
+            string worldUuid = pr.ReadString();
+            string worldToken = pr.ReadString();
+            int saveVersion = pr.ReadInt32();
+            int baseCloudVersion = pr.ReadInt32();
+            bool cloudEnabled = pr.ReadBool();
+            string lastHostUuid = pr.ReadString();
+            byte[] savGz = pr.ReadBytes();
+            byte[] srmpGz = pr.ReadBytes();
+
+            if (string.IsNullOrEmpty(worldUuid) || savGz == null || savGz.Length == 0) return;
+
+            WorldMetadata meta = SessionIdentity.CurrentWorld ?? new WorldMetadata();
+            meta.WorldUUID = worldUuid;
+            if (!string.IsNullOrEmpty(worldToken)) meta.WorldToken = worldToken;
+            if (saveVersion > meta.SaveVersion) meta.SaveVersion = saveVersion;
+            meta.BaseCloudVersion = baseCloudVersion;
+            meta.CloudSyncEnabled = cloudEnabled;
+            meta.LastHostPlayerUuid = lastHostUuid;
+            SessionIdentity.CurrentWorld = meta;
+            LastReplicatedSaveVersion = saveVersion;
+
+            ThreadPool.QueueUserWorkItem(delegate (object state)
+            {
+                try
+                {
+                    byte[] rawSav = DecompressBytes(savGz);
+                    byte[] rawSrmp = (srmpGz != null && srmpGz.Length > 0) ? DecompressBytes(srmpGz) : null;
+                    if (rawSrmp != null)
+                    {
+                        lock (_pendingSendLock)
+                        {
+                            _pendingImportedSrmp = rawSrmp;
+                        }
+                    }
+                    WriteReplicaToDiskInternal(worldUuid, rawSav, rawSrmp);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[SRMP] Error guardando replica local P2P: " + ex.Message);
+                }
+            });
+        }
+
+        private static void WriteReplicaToDiskAsync(string worldUuid, byte[] rawSav, byte[] rawSrmp)
+        {
+            if (string.IsNullOrEmpty(worldUuid) || rawSav == null || rawSav.Length == 0) return;
+            ThreadPool.QueueUserWorkItem(delegate (object state)
+            {
+                try
+                {
+                    WriteReplicaToDiskInternal(worldUuid, rawSav, rawSrmp);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[SRMP] Error escribiendo replica en disco: " + ex.Message);
+                }
+            });
+        }
+
+        private static void WriteReplicaToDiskInternal(string worldUuid, byte[] rawSav, byte[] rawSrmp)
+        {
+            if (string.IsNullOrEmpty(worldUuid)) return;
+            string dir = Path.Combine(Path.Combine(BepInEx.Paths.ConfigPath, "SlimeRancherMP_Worlds"), "Replicas");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            string safeId = worldUuid;
+            char[] invalid = Path.GetInvalidFileNameChars();
+            for (int i = 0; i < invalid.Length; i++) safeId = safeId.Replace(invalid[i], '_');
+
+            if (rawSav != null && rawSav.Length > 0)
+            {
+                File.WriteAllBytes(Path.Combine(dir, safeId + ".sav"), rawSav);
+            }
+            if (rawSrmp != null && rawSrmp.Length > 0)
+            {
+                File.WriteAllBytes(Path.Combine(dir, safeId + ".srmp"), rawSrmp);
+            }
         }
 
         private static void ApplyWorldSaveData(PacketReader pr, ActorSyncModule actors)
@@ -234,6 +559,7 @@ namespace SlimeRancherMP.Game.Sync
                     net.AddSystemChat(string.Format("Cargando mundo v{0} ({1} KB)...", saveVersion, rawBytes.Length / 1024));
                 }
 
+                Plugin.Log.LogInfo(string.Format("[SRMP] WorldSaveData recibido (v{0}, {1} KB raw). Iniciando BeginLoad...", saveVersion, rawBytes.Length / 1024));
                 GameContext.Instance.AutoSaveDirector.BeginLoad(
                     WorldSyncController.RemoteGameName,
                     WorldSyncController.RemoteSaveName,

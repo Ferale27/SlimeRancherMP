@@ -153,10 +153,18 @@ namespace SlimeRancherMP.Patches
         {
             if (!IsConnectedClient() && __instance != null && __instance.SavedGame != null && __instance.SavedGame.GameState != null)
             {
-                string canonicalGameName = __instance.SavedGame.GameState.gameName;
-                if (!string.IsNullOrEmpty(canonicalGameName) && canonicalGameName != WorldSyncController.RemoteGameName)
+                if (WorldSyncController.IsLoadedFromRemoteMemory(__instance))
                 {
-                    WorldSyncController.CurrentLocalSaveKey = canonicalGameName;
+                    WorldSyncController.RebindLoadedSaveToLocalSlot(SessionIdentity.CurrentWorld ?? WorldMetadata.CreateNew(false));
+                    WorldSyncController.ClearPendingRemoteSave();
+                }
+                else
+                {
+                    string canonicalGameName = __instance.SavedGame.GameState.gameName;
+                    if (!string.IsNullOrEmpty(canonicalGameName) && canonicalGameName != WorldSyncController.RemoteGameName)
+                    {
+                        WorldSyncController.CurrentLocalSaveKey = canonicalGameName;
+                    }
                 }
             }
             if (WorldSyncController.Instance != null)
@@ -470,6 +478,167 @@ namespace SlimeRancherMP.Patches
         {
             if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
             WorldSyncController.Instance.NotifyLocalFastForward(fastForwardUntil);
+        }
+
+        [HarmonyPatch(typeof(AmbianceDirector), "RandomWeather")]
+        [HarmonyPrefix]
+        private static bool AmbianceDirector_RandomWeather_Prefix(ref AmbianceDirector.Weather __result)
+        {
+            if (IsClientSyncingActors() && WorldSyncController.IsInWorld() && WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady)
+            {
+                WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+                if (wm != null)
+                {
+                    __result = wm.currWeather;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [HarmonyPatch(typeof(FirestormActivator), "MaybeStartFirestorm")]
+        [HarmonyPrefix]
+        private static bool FirestormActivator_MaybeStartFirestorm_Prefix()
+        {
+            return !(IsClientSyncingActors() && WorldSyncController.IsInWorld());
+        }
+
+        // --- Range Exchange (ExchangeDirector / ExchangeAcceptor / ProgressDirector) Sync ---
+
+        [HarmonyPatch(typeof(ExchangeDirector), "SetupPendingOfferRanchers")]
+        [HarmonyPrefix]
+        private static bool ExchangeDirector_SetupPendingOfferRanchers_Prefix()
+        {
+            return !(SessionAuthority.IsClientMode && WorldSyncController.IsInWorld());
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "SetupPendingOfferRanchers")]
+        [HarmonyPostfix]
+        private static void ExchangeDirector_SetupPendingOfferRanchers_Postfix()
+        {
+            if (SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "PrepareNextDailyOffer")]
+        [HarmonyPrefix]
+        private static bool ExchangeDirector_PrepareNextDailyOffer_Prefix()
+        {
+            return !(SessionAuthority.IsClientMode && WorldSyncController.IsInWorld());
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "SelectDailyOffer")]
+        [HarmonyPrefix]
+        private static bool ExchangeDirector_SelectDailyOffer_Prefix(string rancherId, bool isFirstOffer, ref bool __result)
+        {
+            if (SessionAuthority.IsClientMode && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.RequestSelectDailyOffer(rancherId, isFirstOffer);
+                __result = true;
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "SelectDailyOffer")]
+        [HarmonyPostfix]
+        private static void ExchangeDirector_SelectDailyOffer_Postfix(bool __result)
+        {
+            if (__result && SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "TryAccept")]
+        [HarmonyPostfix]
+        private static void ExchangeDirector_TryAccept_Postfix(bool __result)
+        {
+            if (__result && SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(ExchangeDirector), "RewardsDidSpawn")]
+        [HarmonyPostfix]
+        private static void ExchangeDirector_RewardsDidSpawn_Postfix()
+        {
+            if (SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(ExchangeAcceptor), "OnTriggerEnter")]
+        [HarmonyPrefix]
+        private static bool ExchangeAcceptor_OnTriggerEnter_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(ProgressDirector), "SetProgress")]
+        [HarmonyPostfix]
+        private static void ProgressDirector_SetProgress_Postfix()
+        {
+            if (SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(ProgressDirector), "SetUniqueProgress")]
+        [HarmonyPostfix]
+        private static void ProgressDirector_SetUniqueProgress_Postfix()
+        {
+            if (SessionAuthority.IsLocalAuthority && !WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyHostExchangeChanged();
+            }
+        }
+
+        // --- Host Remote-Region Visual Suppression (headless simulation outside Host view) ---
+
+        [HarmonyPatch(typeof(Region), "Unproxy")]
+        [HarmonyPostfix]
+        private static void Region_Unproxy_Postfix(Region __instance)
+        {
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.OnHostRegionUnproxied(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Region), "AddNonProxiedReference")]
+        [HarmonyPostfix]
+        private static void Region_AddNonProxiedReference_Postfix(Region __instance)
+        {
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.OnHostRegionProxyRefChanged(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Region), "RemoveNonProxiedReference")]
+        [HarmonyPostfix]
+        private static void Region_RemoveNonProxiedReference_Postfix(Region __instance)
+        {
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.OnHostRegionProxyRefChanged(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Region), "OnRegionSetDeactivated")]
+        [HarmonyPrefix]
+        private static void Region_OnRegionSetDeactivated_Prefix(Region __instance)
+        {
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.OnHostRegionSetDeactivated(__instance);
+            }
         }
 
         // --- Ranch Plot Sync ---

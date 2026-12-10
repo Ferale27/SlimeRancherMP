@@ -18,6 +18,7 @@ namespace SlimeRancherMP.Net
             PacketReceived,
             ClientConnected,
             ClientDisconnected,
+            HostMigrated,
             Error
         }
 

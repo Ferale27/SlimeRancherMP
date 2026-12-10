@@ -12,6 +12,7 @@ namespace SlimeRancherMP.Core
         public int SaveVersion;
         public int BaseCloudVersion;
         public bool CloudSyncEnabled;
+        public string LastHostPlayerUuid;
 
         public WorldMetadata()
         {
@@ -20,6 +21,7 @@ namespace SlimeRancherMP.Core
             SaveVersion = 1;
             BaseCloudVersion = 0;
             CloudSyncEnabled = false;
+            LastHostPlayerUuid = string.Empty;
         }
 
         public static WorldMetadata CreateNew(bool cloudEnabled)
@@ -30,6 +32,7 @@ namespace SlimeRancherMP.Core
             meta.SaveVersion = 1;
             meta.BaseCloudVersion = 0;
             meta.CloudSyncEnabled = cloudEnabled;
+            meta.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
             return meta;
         }
 

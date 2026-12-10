@@ -67,6 +67,10 @@
       <HintPath>$(SlimeRancherDir)\SlimeRancher_Data\Managed\UnityEngine.AnimationModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.ParticleSystemModule">
+      <HintPath>$(SlimeRancherDir)\SlimeRancher_Data\Managed\UnityEngine.ParticleSystemModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="LiteNetLib">
       <HintPath>lib\LiteNetLib.dll</HintPath>
     </Reference>

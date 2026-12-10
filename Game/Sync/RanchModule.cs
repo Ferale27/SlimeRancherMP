@@ -660,8 +660,9 @@ namespace SlimeRancherMP.Game.Sync
 
                 if (!updatedScene)
                 {
-                    LandPlotModel lpm = SceneContext.Instance.GameModel.GetLandPlotModel(plotId);
-                    if (lpm != null && lpm.siloAmmo != null)
+                    Dictionary<string, LandPlotModel> allPlots = SceneContext.Instance.GameModel.AllLandPlots();
+                    LandPlotModel lpm;
+                    if (allPlots != null && allPlots.TryGetValue(plotId, out lpm) && lpm != null && lpm.siloAmmo != null)
                     {
                         AmmoModel am;
                         if (lpm.siloAmmo.TryGetValue(storageType, out am) && am != null && am.slots != null)
@@ -782,8 +783,9 @@ namespace SlimeRancherMP.Game.Sync
                     feeder.SetFeederSpeed(speed);
                 }
 
-                LandPlotModel lpm = SceneContext.Instance.GameModel.GetLandPlotModel(plotId);
-                if (lpm != null)
+                Dictionary<string, LandPlotModel> allPlots = SceneContext.Instance.GameModel.AllLandPlots();
+                LandPlotModel lpm;
+                if (allPlots != null && allPlots.TryGetValue(plotId, out lpm) && lpm != null)
                 {
                     lpm.feederCycleSpeed = speed;
                 }

@@ -17,32 +17,359 @@ namespace SlimeRancherMP.Game.Sync
     {
         private static readonly MethodInfo GordoSetEatenCountMethod = AccessTools.Method(typeof(GordoEat), "SetEatenCount", new Type[] { typeof(int) });
         private static readonly MethodInfo SwitchSetStateForAllMethod = AccessTools.Method(typeof(WorldStateMasterSwitch), "SetStateForAll", new Type[] { typeof(SwitchHandler.State), typeof(bool) });
+        private static readonly FieldInfo ExchangeOnOfferChangedField = AccessTools.Field(typeof(ExchangeDirector), "onOfferChanged");
+        private static readonly MethodInfo ProgressNoteChangedMethod = AccessTools.Method(typeof(ProgressDirector), "NoteProgressChanged", new Type[] { typeof(ProgressDirector.ProgressType) });
 
         private float _nextWorldTimeSync;
+        private bool _hasLastWorldModelState;
+        private float _lastEconSeed;
+        private int _lastWeather;
+        private double _lastWeatherUntil;
+        private int _lastFirestormMode;
+        private int _lastFirestormAmbianceMode;
+        private double _lastNextFirestormTime;
+        private double _lastEndFirestormTime;
+        private double _lastEndFirecolumnsTime;
+        private int _lastMarketChecksum;
+        private int _lastExchangeChecksum;
+        private bool _exchangeDirty;
+        private byte[] _pendingWorldModelPayload;
+        private byte[] _pendingExchangePayload;
+
+        public bool HasPendingWorldModel { get { return _pendingWorldModelPayload != null; } }
+        public bool HasPendingExchange { get { return _pendingExchangePayload != null; } }
 
         public void Reset()
         {
             _nextWorldTimeSync = 0f;
+            _hasLastWorldModelState = false;
+            _lastEconSeed = 0f;
+            _lastWeather = 0;
+            _lastWeatherUntil = 0.0;
+            _lastFirestormMode = 0;
+            _lastFirestormAmbianceMode = 0;
+            _lastNextFirestormTime = 0.0;
+            _lastEndFirestormTime = 0.0;
+            _lastEndFirecolumnsTime = 0.0;
+            _lastMarketChecksum = 0;
+            _lastExchangeChecksum = 0;
+            _exchangeDirty = false;
+            _pendingWorldModelPayload = null;
+            _pendingExchangePayload = null;
+        }
+
+        public void ApplyPendingWorldModelIfAny()
+        {
+            if (_pendingWorldModelPayload == null || !WorldSyncController.IsInWorld()) return;
+            byte[] data = _pendingWorldModelPayload;
+            _pendingWorldModelPayload = null;
+            using (PacketReader pr = new PacketReader(data))
+            {
+                ApplyRemoteWorldModel(pr);
+            }
+        }
+
+        public void ApplyPendingExchangeIfAny()
+        {
+            if (_pendingExchangePayload == null || !WorldSyncController.IsInWorld()) return;
+            byte[] data = _pendingExchangePayload;
+            _pendingExchangePayload = null;
+            using (PacketReader pr = new PacketReader(data))
+            {
+                ApplyRemoteExchangeState(pr);
+            }
+        }
+
+        public void NotifyHostExchangeChanged()
+        {
+            if (SessionAuthority.IsLocalAuthority)
+            {
+                _exchangeDirty = true;
+            }
+        }
+
+        public void RequestSelectDailyOffer(string rancherId, bool isFirstOffer)
+        {
+            NetworkManager net = NetworkManager.Instance;
+            if (net == null || !SessionAuthority.IsClientMode || WorldSyncController.IsApplyingRemote) return;
+            if (string.IsNullOrEmpty(rancherId)) return;
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteString(rancherId);
+                pw.WriteBool(isFirstOffer);
+                net.SendReliable(PacketType.ExchangeSelectOffer, pw.ToArray(), -1);
+            }
         }
 
         public void Tick(NetworkManager net, float now)
         {
-            if (SessionAuthority.IsLocalAuthority && Plugin.Instance != null && Plugin.Instance.SyncTime.Value && now >= _nextWorldTimeSync)
+            if (!SessionAuthority.IsLocalAuthority) return;
+
+            if (_exchangeDirty)
+            {
+                _exchangeDirty = false;
+                CheckAndBroadcastExchangeChanges(net, true);
+            }
+
+            if (now >= _nextWorldTimeSync)
             {
                 _nextWorldTimeSync = now + 1.0f;
-                SendWorldTime(net);
+                if (Plugin.Instance == null || Plugin.Instance.SyncTime.Value)
+                {
+                    SendWorldTime(net);
+                }
+                CheckAndBroadcastWorldModelChanges(net);
+                CheckAndBroadcastExchangeChanges(net, false);
             }
         }
 
         private static void SendWorldTime(NetworkManager net)
         {
-            if (SceneContext.Instance.TimeDirector == null) return;
+            if (SceneContext.Instance == null || SceneContext.Instance.TimeDirector == null) return;
             double wt = SceneContext.Instance.TimeDirector.WorldTime();
+            long nextActorId = ActorSyncModule.GetNextActorId();
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteDouble(wt);
+                pw.WriteInt64(nextActorId);
                 net.SendUnreliable(PacketType.WorldTimeSync, pw.ToArray(), -1);
             }
+        }
+
+        private static int ComputeMarketChecksum(Dictionary<Identifiable.Id, float> sat)
+        {
+            if (sat == null || sat.Count == 0) return 0;
+            int hash = sat.Count * 397;
+            foreach (KeyValuePair<Identifiable.Id, float> kv in sat)
+            {
+                int k = (int)kv.Key;
+                int v = (int)(kv.Value * 1000f);
+                hash ^= ((k * 73856093) ^ (v * 19349663));
+            }
+            return hash;
+        }
+
+        private static byte[] BuildWorldModelPayload(WorldModel wm, bool includeMarket)
+        {
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteSingle(wm.econSeed);
+                pw.WriteByte((byte)wm.currWeather);
+                pw.WriteDouble(wm.weatherUntil);
+                pw.WriteByte((byte)wm.currFirestormMode);
+                pw.WriteByte((byte)wm.currFirestormAmbianceMode);
+                pw.WriteDouble(wm.nextFirestormTime);
+                pw.WriteDouble(wm.endFirestormTime);
+                pw.WriteDouble(wm.endFirecolumnsTime);
+                pw.WriteBool(includeMarket && wm.marketSaturation != null);
+                if (includeMarket && wm.marketSaturation != null)
+                {
+                    pw.WriteUInt16((ushort)Math.Min(wm.marketSaturation.Count, ushort.MaxValue));
+                    foreach (KeyValuePair<Identifiable.Id, float> kv in wm.marketSaturation)
+                    {
+                        pw.WriteInt32((int)kv.Key);
+                        pw.WriteSingle(kv.Value);
+                    }
+                }
+                return pw.ToArray();
+            }
+        }
+
+        public void SendWorldModelToPeer(NetworkManager net, int peerId)
+        {
+            if (net == null || !SessionAuthority.IsLocalAuthority || !WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+            net.SendToPeer(peerId, PacketType.WorldModelSync, BuildWorldModelPayload(wm, true));
+            SendExchangeStateToPeer(net, peerId);
+        }
+
+        private static int ComputeExchangeChecksum(WorldModel wm, ProgressModel pm)
+        {
+            int h = 17;
+            if (wm != null)
+            {
+                h = h * 31 + ((int)(wm.nextDailyOfferCreateTime * 0.1));
+                if (wm.pendingOfferRancherIds != null)
+                {
+                    h = h * 31 + wm.pendingOfferRancherIds.Count;
+                    for (int i = 0; i < wm.pendingOfferRancherIds.Count; i++)
+                    {
+                        string s = wm.pendingOfferRancherIds[i];
+                        if (s != null) h = h * 31 + s.GetHashCode();
+                    }
+                }
+                if (wm.currOffers != null)
+                {
+                    h = h * 31 + wm.currOffers.Count;
+                    foreach (KeyValuePair<ExchangeDirector.OfferType, ExchangeDirector.Offer> kv in wm.currOffers)
+                    {
+                        h ^= ((int)kv.Key * 73856093);
+                        ExchangeDirector.Offer o = kv.Value;
+                        if (o == null) continue;
+                        if (o.offerId != null) h ^= o.offerId.GetHashCode();
+                        if (o.rancherId != null) h ^= (o.rancherId.GetHashCode() * 19349663);
+                        if (o.requests != null)
+                        {
+                            for (int i = 0; i < o.requests.Count; i++)
+                            {
+                                ExchangeDirector.RequestedItemEntry r = o.requests[i];
+                                if (r != null) h = h * 31 + ((int)r.id ^ (r.count << 8) ^ (r.progress << 16));
+                            }
+                        }
+                    }
+                }
+            }
+            if (pm != null && pm.progressDict != null)
+            {
+                h = h * 31 + pm.progressDict.Count;
+                foreach (KeyValuePair<ProgressDirector.ProgressType, int> kv in pm.progressDict)
+                {
+                    h ^= (((int)kv.Key * 83492791) ^ (kv.Value * 2971));
+                }
+            }
+            return h;
+        }
+
+        private static byte[] BuildExchangePayload(WorldModel wm, ProgressModel pm)
+        {
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteDouble(wm.nextDailyOfferCreateTime);
+
+                int pendingCount = wm.pendingOfferRancherIds != null ? wm.pendingOfferRancherIds.Count : 0;
+                pw.WriteByte((byte)Math.Min(pendingCount, 255));
+                for (int i = 0; i < pendingCount && i < 255; i++)
+                {
+                    pw.WriteString(wm.pendingOfferRancherIds[i] ?? string.Empty);
+                }
+
+                int lastCount = wm.lastOfferRancherIds != null ? wm.lastOfferRancherIds.Count : 0;
+                pw.WriteByte((byte)Math.Min(lastCount, 255));
+                for (int i = 0; i < lastCount && i < 255; i++)
+                {
+                    pw.WriteString(wm.lastOfferRancherIds[i] ?? string.Empty);
+                }
+
+                int offerCount = wm.currOffers != null ? wm.currOffers.Count : 0;
+                pw.WriteByte((byte)Math.Min(offerCount, 255));
+                if (wm.currOffers != null)
+                {
+                    int written = 0;
+                    foreach (KeyValuePair<ExchangeDirector.OfferType, ExchangeDirector.Offer> kv in wm.currOffers)
+                    {
+                        if (written >= 255) break;
+                        written++;
+                        pw.WriteByte((byte)kv.Key);
+                        ExchangeDirector.Offer o = kv.Value;
+                        pw.WriteBool(o != null);
+                        if (o == null) continue;
+
+                        pw.WriteString(o.offerId ?? string.Empty);
+                        pw.WriteString(o.rancherId ?? string.Empty);
+                        pw.WriteDouble(o.expireTime);
+                        pw.WriteDouble(o.earlyExchangeTime);
+
+                        int reqCount = o.requests != null ? o.requests.Count : 0;
+                        pw.WriteByte((byte)Math.Min(reqCount, 255));
+                        for (int i = 0; i < reqCount && i < 255; i++)
+                        {
+                            ExchangeDirector.RequestedItemEntry req = o.requests[i];
+                            pw.WriteInt32(req != null ? (int)req.id : 0);
+                            pw.WriteInt32(req != null ? req.count : 0);
+                            pw.WriteInt32(req != null ? req.progress : 0);
+                            pw.WriteInt32(req != null ? (int)req.specReward : 0);
+                        }
+
+                        int rewCount = o.rewards != null ? o.rewards.Count : 0;
+                        pw.WriteByte((byte)Math.Min(rewCount, 255));
+                        for (int i = 0; i < rewCount && i < 255; i++)
+                        {
+                            ExchangeDirector.ItemEntry rew = o.rewards[i];
+                            pw.WriteInt32(rew != null ? (int)rew.id : 0);
+                            pw.WriteInt32(rew != null ? rew.count : 0);
+                            pw.WriteInt32(rew != null ? (int)rew.specReward : 0);
+                        }
+                    }
+                }
+
+                int progCount = (pm != null && pm.progressDict != null) ? pm.progressDict.Count : 0;
+                pw.WriteUInt16((ushort)Math.Min(progCount, ushort.MaxValue));
+                if (pm != null && pm.progressDict != null)
+                {
+                    foreach (KeyValuePair<ProgressDirector.ProgressType, int> kv in pm.progressDict)
+                    {
+                        pw.WriteInt32((int)kv.Key);
+                        pw.WriteInt32(kv.Value);
+                    }
+                }
+
+                return pw.ToArray();
+            }
+        }
+
+        public void SendExchangeStateToPeer(NetworkManager net, int peerId)
+        {
+            if (net == null || !SessionAuthority.IsLocalAuthority || !WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+            ProgressModel pm = SceneContext.Instance.GameModel.GetProgressModel();
+            net.SendToPeer(peerId, PacketType.ExchangeSync, BuildExchangePayload(wm, pm));
+        }
+
+        private void CheckAndBroadcastExchangeChanges(NetworkManager net, bool force)
+        {
+            if (net == null || !WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+            ProgressModel pm = SceneContext.Instance.GameModel.GetProgressModel();
+
+            int checksum = ComputeExchangeChecksum(wm, pm);
+            if (!force && checksum == _lastExchangeChecksum) return;
+            _lastExchangeChecksum = checksum;
+
+            if (net.PlayerCount > 1)
+            {
+                net.SendReliable(PacketType.ExchangeSync, BuildExchangePayload(wm, pm), -1);
+            }
+        }
+
+        private void CheckAndBroadcastWorldModelChanges(NetworkManager net)
+        {
+            if (net == null || !WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+
+            int weather = (int)wm.currWeather;
+            int fsMode = (int)wm.currFirestormMode;
+            int fsAmb = (int)wm.currFirestormAmbianceMode;
+            int marketChecksum = ComputeMarketChecksum(wm.marketSaturation);
+
+            bool econChanged = !_hasLastWorldModelState || Math.Abs(wm.econSeed - _lastEconSeed) > 1e-5f;
+            bool marketChanged = !_hasLastWorldModelState || marketChecksum != _lastMarketChecksum;
+            bool envChanged = !_hasLastWorldModelState
+                || weather != _lastWeather
+                || Math.Abs(wm.weatherUntil - _lastWeatherUntil) > 0.01
+                || fsMode != _lastFirestormMode
+                || fsAmb != _lastFirestormAmbianceMode
+                || Math.Abs(wm.nextFirestormTime - _lastNextFirestormTime) > 0.01
+                || Math.Abs(wm.endFirestormTime - _lastEndFirestormTime) > 0.01
+                || Math.Abs(wm.endFirecolumnsTime - _lastEndFirecolumnsTime) > 0.01;
+
+            if (!econChanged && !marketChanged && !envChanged) return;
+
+            _hasLastWorldModelState = true;
+            _lastEconSeed = wm.econSeed;
+            _lastWeather = weather;
+            _lastWeatherUntil = wm.weatherUntil;
+            _lastFirestormMode = fsMode;
+            _lastFirestormAmbianceMode = fsAmb;
+            _lastNextFirestormTime = wm.nextFirestormTime;
+            _lastEndFirestormTime = wm.endFirestormTime;
+            _lastEndFirecolumnsTime = wm.endFirecolumnsTime;
+            _lastMarketChecksum = marketChecksum;
+
+            net.SendReliable(PacketType.WorldModelSync, BuildWorldModelPayload(wm, econChanged || marketChanged), -1);
         }
 
         public void NotifyLocalKeysChanged(int delta)
@@ -211,9 +538,59 @@ namespace SlimeRancherMP.Game.Sync
             switch (type)
             {
                 case PacketType.WorldTimeSync:
-                    if (SessionAuthority.IsClientMode && Plugin.Instance != null && Plugin.Instance.SyncTime.Value)
+                    if (SessionAuthority.IsClientMode)
                     {
-                        ApplyRemoteWorldTime(pr.ReadDouble(), false);
+                        double wt = pr.ReadDouble();
+                        if (Plugin.Instance == null || Plugin.Instance.SyncTime.Value)
+                        {
+                            ApplyRemoteWorldTime(wt, false);
+                        }
+                        if (pr.HasBytes(8))
+                        {
+                            long hostNextActorId = pr.ReadInt64();
+                            ActorSyncModule.SyncClientNextActorId(hostNextActorId);
+                        }
+                    }
+                    return true;
+
+                case PacketType.WorldModelSync:
+                    if (SessionAuthority.IsClientMode)
+                    {
+                        if (WorldSyncController.IsInWorld() && WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady)
+                        {
+                            ApplyRemoteWorldModel(pr);
+                        }
+                        else if (rawPayload != null && rawPayload.Length > 0)
+                        {
+                            _pendingWorldModelPayload = rawPayload;
+                        }
+                    }
+                    return true;
+
+                case PacketType.ExchangeSync:
+                    if (SessionAuthority.IsClientMode)
+                    {
+                        if (WorldSyncController.IsInWorld() && WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady)
+                        {
+                            ApplyRemoteExchangeState(pr);
+                        }
+                        else if (rawPayload != null && rawPayload.Length > 0)
+                        {
+                            _pendingExchangePayload = rawPayload;
+                        }
+                    }
+                    return true;
+
+                case PacketType.ExchangeSelectOffer:
+                    if (SessionAuthority.IsLocalAuthority && WorldSyncController.IsInWorld())
+                    {
+                        string rancherId = pr.ReadString();
+                        bool isFirstOffer = pr.ReadBool();
+                        if (!string.IsNullOrEmpty(rancherId) && SceneContext.Instance.ExchangeDirector != null)
+                        {
+                            SceneContext.Instance.ExchangeDirector.SelectDailyOffer(rancherId, isFirstOffer);
+                            _exchangeDirty = true;
+                        }
                     }
                     return true;
 
@@ -356,6 +733,207 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        private static void ApplyRemoteWorldModel(PacketReader pr)
+        {
+            if (!WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+
+            float econSeed = pr.ReadSingle();
+            AmbianceDirector.Weather weather = (AmbianceDirector.Weather)pr.ReadByte();
+            double weatherUntil = pr.ReadDouble();
+            FirestormActivator.Mode fsMode = (FirestormActivator.Mode)pr.ReadByte();
+            FirestormActivator.Mode fsAmb = (FirestormActivator.Mode)pr.ReadByte();
+            double nextFs = pr.ReadDouble();
+            double endFs = pr.ReadDouble();
+            double endCols = pr.ReadDouble();
+            bool hasMarket = pr.HasBytes(1) && pr.ReadBool();
+
+            Dictionary<Identifiable.Id, float> newMarket = null;
+            if (hasMarket && pr.HasBytes(2))
+            {
+                int count = pr.ReadUInt16();
+                newMarket = new Dictionary<Identifiable.Id, float>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    if (!pr.HasBytes(8)) break;
+                    Identifiable.Id k = (Identifiable.Id)pr.ReadInt32();
+                    float v = pr.ReadSingle();
+                    newMarket[k] = v;
+                }
+            }
+
+            bool econSeedChanged = Math.Abs(wm.econSeed - econSeed) > 1e-5f;
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                wm.econSeed = econSeed;
+                wm.currWeather = weather;
+                wm.weatherUntil = weatherUntil;
+                wm.currFirestormMode = fsMode;
+                wm.currFirestormAmbianceMode = fsAmb;
+                wm.nextFirestormTime = nextFs;
+                wm.endFirestormTime = endFs;
+                wm.endFirecolumnsTime = endCols;
+
+                if (SceneContext.Instance.AmbianceDirector != null)
+                {
+                    bool stormActive = fsAmb == FirestormActivator.Mode.ACTIVE || fsMode == FirestormActivator.Mode.ACTIVE;
+                    SceneContext.Instance.AmbianceDirector.SetFirestormActive(stormActive);
+                }
+
+                if (newMarket != null)
+                {
+                    if (wm.marketSaturation == null) wm.marketSaturation = new Dictionary<Identifiable.Id, float>();
+                    else wm.marketSaturation.Clear();
+                    foreach (KeyValuePair<Identifiable.Id, float> kv in newMarket)
+                    {
+                        wm.marketSaturation[kv.Key] = kv.Value;
+                    }
+                }
+
+                if ((econSeedChanged || newMarket != null) && SceneContext.Instance.EconomyDirector != null && SceneContext.Instance.TimeDirector != null)
+                {
+                    SceneContext.Instance.EconomyDirector.ResetPrices(wm, SceneContext.Instance.TimeDirector.CurrDay());
+                }
+            }
+            finally
+            {
+                WorldSyncController.EndApplyingRemote();
+            }
+        }
+
+        private static void ApplyRemoteExchangeState(PacketReader pr)
+        {
+            if (!WorldSyncController.IsInWorld()) return;
+            WorldModel wm = SceneContext.Instance.GameModel.GetWorldModel();
+            if (wm == null) return;
+
+            double nextDailyTime = pr.ReadDouble();
+
+            int pendingCount = pr.ReadByte();
+            List<string> pendingRanchers = new List<string>(pendingCount);
+            for (int i = 0; i < pendingCount; i++)
+            {
+                pendingRanchers.Add(pr.ReadString());
+            }
+
+            int lastCount = pr.ReadByte();
+            List<string> lastRanchers = new List<string>(lastCount);
+            for (int i = 0; i < lastCount; i++)
+            {
+                lastRanchers.Add(pr.ReadString());
+            }
+
+            int offerCount = pr.ReadByte();
+            Dictionary<ExchangeDirector.OfferType, ExchangeDirector.Offer> offers =
+                new Dictionary<ExchangeDirector.OfferType, ExchangeDirector.Offer>(offerCount);
+            for (int i = 0; i < offerCount; i++)
+            {
+                ExchangeDirector.OfferType offerType = (ExchangeDirector.OfferType)pr.ReadByte();
+                bool hasOffer = pr.ReadBool();
+                if (!hasOffer) continue;
+
+                string offerId = pr.ReadString();
+                string rancherId = pr.ReadString();
+                double expireTime = pr.ReadDouble();
+                double earlyTime = pr.ReadDouble();
+
+                int reqCount = pr.ReadByte();
+                List<ExchangeDirector.RequestedItemEntry> reqs = new List<ExchangeDirector.RequestedItemEntry>(reqCount);
+                for (int r = 0; r < reqCount; r++)
+                {
+                    Identifiable.Id id = (Identifiable.Id)pr.ReadInt32();
+                    int count = pr.ReadInt32();
+                    int progress = pr.ReadInt32();
+                    ExchangeDirector.NonIdentReward spec = (ExchangeDirector.NonIdentReward)pr.ReadInt32();
+                    reqs.Add(new ExchangeDirector.RequestedItemEntry(id, count, progress, spec));
+                }
+
+                int rewCount = pr.ReadByte();
+                List<ExchangeDirector.ItemEntry> rews = new List<ExchangeDirector.ItemEntry>(rewCount);
+                for (int w = 0; w < rewCount; w++)
+                {
+                    Identifiable.Id id = (Identifiable.Id)pr.ReadInt32();
+                    int count = pr.ReadInt32();
+                    ExchangeDirector.NonIdentReward spec = (ExchangeDirector.NonIdentReward)pr.ReadInt32();
+                    rews.Add(new ExchangeDirector.ItemEntry(id, count, spec));
+                }
+
+                offers[offerType] = new ExchangeDirector.Offer(offerId, rancherId, expireTime, earlyTime, reqs, rews);
+            }
+
+            int progCount = pr.HasBytes(2) ? pr.ReadUInt16() : 0;
+            Dictionary<ProgressDirector.ProgressType, int> newProg =
+                new Dictionary<ProgressDirector.ProgressType, int>(progCount);
+            for (int i = 0; i < progCount; i++)
+            {
+                if (!pr.HasBytes(8)) break;
+                ProgressDirector.ProgressType pt = (ProgressDirector.ProgressType)pr.ReadInt32();
+                int val = pr.ReadInt32();
+                newProg[pt] = val;
+            }
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                wm.nextDailyOfferCreateTime = nextDailyTime;
+
+                if (wm.pendingOfferRancherIds == null) wm.pendingOfferRancherIds = new List<string>();
+                else wm.pendingOfferRancherIds.Clear();
+                wm.pendingOfferRancherIds.AddRange(pendingRanchers);
+
+                if (wm.lastOfferRancherIds == null) wm.lastOfferRancherIds = new List<string>();
+                else wm.lastOfferRancherIds.Clear();
+                wm.lastOfferRancherIds.AddRange(lastRanchers);
+
+                if (wm.currOffers == null) wm.currOffers = new Dictionary<ExchangeDirector.OfferType, ExchangeDirector.Offer>();
+                else wm.currOffers.Clear();
+                foreach (KeyValuePair<ExchangeDirector.OfferType, ExchangeDirector.Offer> kv in offers)
+                {
+                    wm.currOffers[kv.Key] = kv.Value;
+                }
+
+                if (SceneContext.Instance.ExchangeDirector != null && ExchangeOnOfferChangedField != null)
+                {
+                    ExchangeDirector.OnOfferChanged del =
+                        ExchangeOnOfferChangedField.GetValue(SceneContext.Instance.ExchangeDirector) as ExchangeDirector.OnOfferChanged;
+                    if (del != null)
+                    {
+                        del();
+                    }
+                }
+
+                ProgressModel pm = SceneContext.Instance.GameModel.GetProgressModel();
+                if (pm != null && pm.progressDict != null && newProg.Count > 0)
+                {
+                    List<ProgressDirector.ProgressType> changed = null;
+                    foreach (KeyValuePair<ProgressDirector.ProgressType, int> kv in newProg)
+                    {
+                        int cur;
+                        if (!pm.progressDict.TryGetValue(kv.Key, out cur) || cur != kv.Value)
+                        {
+                            pm.progressDict[kv.Key] = kv.Value;
+                            if (changed == null) changed = new List<ProgressDirector.ProgressType>();
+                            changed.Add(kv.Key);
+                        }
+                    }
+                    if (changed != null && SceneContext.Instance.ProgressDirector != null && ProgressNoteChangedMethod != null)
+                    {
+                        for (int i = 0; i < changed.Count; i++)
+                        {
+                            ProgressNoteChangedMethod.Invoke(SceneContext.Instance.ProgressDirector, new object[] { changed[i] });
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                WorldSyncController.EndApplyingRemote();
+            }
+        }
+
         private static void ApplyRemoteKeysDelta(int delta)
         {
             if (!WorldSyncController.IsInWorld() || delta == 0) return;
@@ -421,8 +999,9 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld() || string.IsNullOrEmpty(gordoId)) return;
 
-            GordoModel gm = SceneContext.Instance.GameModel.GetGordoModel(gordoId);
-            if (gm != null)
+            Dictionary<string, GordoModel> allGordos = SceneContext.Instance.GameModel.AllGordos();
+            GordoModel gm;
+            if (allGordos != null && allGordos.TryGetValue(gordoId, out gm) && gm != null)
             {
                 gm.gordoEatenCount = eatenCount;
             }

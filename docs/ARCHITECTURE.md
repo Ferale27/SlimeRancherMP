@@ -1,11 +1,11 @@
-# Arquitectura Técnica de SlimeRancherMP (v0.3.2)
+# Arquitectura Técnica de SlimeRancherMP (v0.4.0)
 
 ## 1. Visión general ("La partida no es de nadie")
 
-`SlimeRancherMP` desacopla la **autoridad temporal de simulación** (`SessionAuthority`) de la **identidad persistente** de jugadores y mundos (`PlayerUUID`, `WorldUUID`, `WorldToken`, `InstanceId`), sobre una abstracción `ITransport` (`ProtocolVersion = 3`, tamaño máximo de paquete `16 MB`).
+`SlimeRancherMP` desacopla la **autoridad temporal de simulación** (`SessionAuthority`) de la **identidad persistente** de jugadores y mundos (`PlayerUUID`, `WorldUUID`, `WorldToken`, `InstanceId`), sobre una abstracción `ITransport` (`ProtocolVersion = 4`, tamaño máximo de paquete `16 MB`).
 
-- **Autoridad actual (`SessionAuthority.IsLocalAuthority`)**: ejecuta la IA de slimes, spawners, ciclos de recursos, comederos, colectores y Gordos. Emite lotes espaciales (`ActorStateBatch`, máx. 20 actores/paquete UDP `Unreliable`) escaneando `GameModel.AllActors()` por `InstanceId` y `RegionSetId` sin presión de GC, y pausa la IA de slimes bajo ownership remoto mediante `SlimeSubbehaviourPlexer.RegisterBehaviorBlocker()`.
-- **Cliente (`SessionAuthority.IsClientMode`)**: recibe el `SavedGame` comprimido con GZip (`WorldSaveData`, compresión en hilo secundario con envío devuelto al hilo principal), lo carga en memoria mediante `FileStorageProvider` parcheado (sin tocar partidas locales), mantiene los **mismos `ActorId`** en `GameModel` mediante `InstantiateActor(long, ...)`, bloquea simulación/despawns/emociones locales (`CellDirector`, `SlimeEmotions`, `SlimeSubbehaviourPlexer`, etc.), gestiona ownership de Vacpack dirigido por eventos (`Vacuumable.capture`/`release`/`SetHeld`) con bucle de interpolación centralizado en `ActorSyncModule`, y conserva su inventario/mejoras personales vía `PlayerProfileSync` por `PlayerUUID`.
+- **Autoridad actual (`SessionAuthority.IsLocalAuthority`)**: ejecuta la IA de slimes, spawners, ciclos de recursos, comederos, colectores y Gordos. Emite lotes espaciales comprimidos (`ActorStateBatch` v4, ~13–15 B/actor, hasta 75 actores / < 1.120 B UDP `Unreliable`) escaneando `GameModel.AllActors()` por `InstanceId` y `RegionSetId` sin presión de GC, suprime renderers/luces/partículas en regiones remotas fuera de la vista del Host (`RemoteRegionModule` + `Region.Unproxy`), sincroniza `WorldModel` (`econSeed`, `marketSaturation`, clima y tormentas de fuego) + `GameModel.nextActorId`, replica periódicamente `.sav` + `.srmp` en P2P (y Nube opcional), y pausa la IA de slimes bajo ownership remoto mediante `SlimeSubbehaviourPlexer.RegisterBehaviorBlocker()`.
+- **Cliente (`SessionAuthority.IsClientMode`)**: recibe el `SavedGame` comprimido con GZip (`WorldSaveData`, compresión en hilo secundario con envío devuelto al hilo principal), lo carga en memoria mediante `FileStorageProvider` parcheado (sin tocar partidas locales), mantiene los **mismos `ActorId`** y `GameModel.nextActorId` en lockstep para permitir **Migración de Host en caliente sin recargar escena**, recibe réplicas P2P (`.sav` + `.srmp`) en disco en segundo plano, bloquea simulación/despawns/emociones locales (`CellDirector`, `SlimeEmotions`, `SlimeSubbehaviourPlexer`, etc.), gestiona ownership de Vacpack dirigido por eventos (`Vacuumable.capture`/`release`/`SetHeld`) con bucle de interpolación centralizado en `ActorSyncModule`, y conserva su inventario/mejoras personales vía `PlayerProfileSync` por `PlayerUUID`.
 
 ---
 
@@ -21,12 +21,13 @@ SlimeRancherMP/
 │   ├── SessionAuthority.cs            # Autoridad temporal, lista ordenada por JoinSeq para migración
 │   └── SceneRegistry.cs               # Caché O(1) respaldado por GameModel (incluye objetos hibernados)
 ├── Net/
-│   ├── PacketType.cs                  # Enum PacketType (1..43)
-│   ├── NetPacket.cs                   # ProtocolVersion=3, PacketWriter con pooling (Rent/Dispose)
+│   ├── PacketType.cs                  # Enum PacketType (1..49)
+│   ├── NetPacket.cs                   # ProtocolVersion=4, varint, quantized offset, smallest-three quat, PacketWriter pool
 │   ├── ITransport.cs                  # Interfaz de transporte (LiteNetLib UDP / TCP LAN)
-│   ├── LiteNetLibTransport.cs         # Transporte UDP con chunking, NAT punchthrough y relay fallback
+│   ├── LiteNetLibTransport.cs         # Transporte UDP con chunking, NAT punchthrough, relay fallback y migración de sala
 │   ├── NetworkTransport.cs            # Implementación TCP length-prefixed de ITransport (LAN)
-│   └── NetworkManager.cs              # Handshake con UUIDs, salas online/LAN, roster, ping y chat
+│   ├── CloudSyncClient.cs             # Cliente HTTP opcional (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}, 409 conflict)
+│   └── NetworkManager.cs              # Handshake con UUIDs, migración de Host en caliente, salas online/LAN, roster y chat
 ├── Game/
 │   ├── WorldSyncController.cs         # Coordinador modular y guard reentrante de aplicación remota
 │   ├── PuppetActor.cs                 # Estado de marioneta en Cliente (tick centralizado + eventos Vacuumable)
@@ -54,19 +55,20 @@ SlimeRancherMP/
 
 ---
 
-## 3. Protocolo de paquetes (`PacketType`, v3)
+## 3. Protocolo de paquetes (`PacketType`, v4)
 
 | Rango | Paquetes | Propósito |
 | :--- | :--- | :--- |
-| `1–6, 39` | `Handshake`, `HandshakeAck`, `HandshakeRejected`, `PlayerJoined`, `PlayerLeft`, `PlayerTransform`, `ChatMessage` | Sesión con `PlayerUUID`/`WorldUUID`/`JoinSeq`, `InstanceId` y rechazo explícito de versión |
-| `7–8, 14–15` | `WorldTimeSync`, `CurrencySync`, `Ping`, `Pong` | Hora del mundo, Newbucks compartidos (con delta HUD) y latencia |
-| `9–11, 16–21` | `ActorSpawned`, `ActorStateBatch`, `ActorDestroyed`, `ClientSpawnActorRequest`, `ClientDestroyActorRequest`, `ActorClaimOwnership`, `ActorReleaseOwnership`, `ActorClientUpdate` | Sincronización espacial de actores por `InstanceId` con `ActorId` unificados |
-| `12–13` | `PlotReplaced`, `PlotUpgraded` | Construcción y mejoras de parcelas por `InstanceId` |
-| `18, 22` | `WorldSnapshot`, `WorldSaveData` | Carga inicial de partida del mundo (`WorldUUID` + `SaveVersion` + `SavedGame` GZip) |
+| `1–6, 39` | `Handshake`, `HandshakeAck`, `HandshakeRejected`, `PlayerJoined`, `PlayerLeft`, `PlayerTransform`, `ChatMessage` | Sesión con `PlayerUUID`/`WorldUUID`/`WorldToken`/`JoinSeq`, reconexión en caliente sin recarga e `InstanceId` |
+| `7–8, 14–15` | `WorldTimeSync`, `CurrencySync`, `Ping`, `Pong` | Hora del mundo + `GameModel.nextActorId`, Newbucks compartidos (con delta HUD) y latencia |
+| `9–11, 16–21, 42, 44` | `ActorSpawned`, `ActorStateBatch`, `ActorDestroyed`, `ClientSpawnActorRequest`, `ClientDestroyActorRequest`, `ActorClaimOwnership`, `ActorReleaseOwnership`, `ActorClientUpdate`, `ClientBreakCrateRequest`, `ActorSpawnQuery` | Actores comprimidos (~14 B/actor: varint + offset 2,5 mm + smallest-three 4 B + bitmask) y consulta de spawns faltantes |
+| `12–13, 43` | `PlotReplaced`, `PlotUpgraded`, `PlotCropPlanted` | Construcción, mejoras y cultivos de parcelas por `InstanceId` |
+| `18, 22, 46` | `WorldSnapshot`, `WorldSaveData`, `WorldReplicaSync` | Carga inicial de mundo y replicación P2P periódica (`.sav` + `.srmp` GZip) |
 | `23–27` *(Bloque A)* | `KeysSync`, `DoorStateSync`, `GordoSync`, `TreasurePodOpened`, `PuzzleSlotFilled` | Llaves, puertas, Gordos, cápsulas y puzles |
 | `28–33` *(Bloque B)* | `PlortSold`, `MarketSync`, `SiloSync`, `GadgetPlaced`, `GadgetRemoved`, `GadgetRotated` | Mercado de plorts, silos y sitios de gadgets |
 | `34–38` *(Bloque C)* | `GadgetsInventorySync`, `SwitchStateSync`, `OasisLiveSync`, `FeederSpeedSync`, `TimeFastForward` | Refinería/planos/gadgets, interruptores, oasis, comedero y dormir |
 | `40–41` *(v0.3.0)* | `PlayerProfileSync`, `InstanceChanged` | Perfil personal por `PlayerUUID` y cambio de instancia |
+| `45, 47–49` *(v0.4.0)* | `WorldModelSync`, `HostMigrationNotice`, `ExchangeSync`, `ExchangeSelectOffer` | `WorldModel` determinista (economía, clima, tormentas de fuego), traspaso de autoridad y máquina de llamadas (`ExchangeDirector` + `ProgressModel`) |
 
 ---
 
@@ -79,7 +81,7 @@ SlimeRancherMP/
 3. **Pausa independiente sin congelar simulación**:
    `TimeDirector.Pause` y `TimeDirector.Unpause` mantienen `Time.timeScale = 1f` cuando `SessionAuthority.IsSessionActive` está activo, evitando congelamientos o parpadeos a `0` al abrir/cerrar `Esc`.
 4. **`ActorId` unificados y consultas `O(1)` sobre `GameModel`**:
-   `ActorSyncModule.EnsurePuppetActor` invoca `GameModel.InstantiateActor(long actorId, ...)` vía reflexión cacheada para mantener los mismos `ActorId` en todos los peers. `SceneRegistry` y `ActorSyncModule` consultan directamente los diccionarios de `GameModel` (`AllLandPlots`, `AllDoors`, `AllGordos`, `AllPods`, `AllSlots`, `AllSwitches`, `AllOases`, `AllGadgetSites`, `GetActorModel`, `AllActors`) en `O(1)` — evitando `FindObjectsOfType` y resolviendo también objetos en regiones hibernadas.
+   `ActorSyncModule.EnsurePuppetActor` invoca `GameModel.InstantiateActor(long actorId, ...)` vía reflexión cacheada para mantener los mismos `ActorId` en todos los peers. `SceneRegistry`, `ActorSyncModule`, `RanchModule` y `WorldProgressModule` consultan directamente los diccionarios de `GameModel` (`AllLandPlots`, `AllDoors`, `AllGordos`, `AllPods`, `AllSlots`, `AllSwitches`, `AllOases`, `AllGadgetSites`, `AllActors`) mediante `TryGetValue` en `O(1)` — evitando `FindObjectsOfType` y `KeyNotFoundException`, y resolviendo también objetos en regiones hibernadas. Al promover un Cliente a Host (o cargar una copia descargada de la nube), `WorldSyncController.RebindLoadedSaveToLocalSlot` re-vincula `AutoSaveDirector.SavedGame` y `currentGameId` a un slot local real (`SRMP_<ShortWorldId>`) para garantizar persistencia en disco.
 5. **Integración nativa con los subsistemas del motor ("arreglar desde la base")**:
    - **Despertar limpio de marionetas hibernadas (`RegionMember.UpdateRegionMembership(true)`)**: `ActorSyncModule` no manipula `Rigidbody`/`Vacuumable`/`ResourceCycle` de actores hibernados al indexarlos en carga y, cuando una marioneta remota recibe posición dentro de una región activa del Cliente, invoca `RegionMember.UpdateRegionMembership(true)` para deshibernarla con sus renderers/colliders intactos. En el Host, `FillSortedNearbyActors` escanea `GameModel.AllActors()` sin GC (< 0,05 ms) para no perder nunca slimes en el aire, en bordes de corral o de mods fuera de `Region.bounds`.
    - **Bloqueo nativo de IA en Host**: al ceder ownership temporal al Cliente, el Host llama a `SlimeSubbehaviourPlexer.RegisterBehaviorBlocker()` / `UnregisterBehaviorBlocker()` y restaura gravedad/bloqueo en release, timeout, desconexión, destrucción o `Reset()`, eliminando comprobaciones Harmony por cada slime en `FixedUpdate`.

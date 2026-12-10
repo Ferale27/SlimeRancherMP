@@ -44,6 +44,12 @@ namespace SlimeRancherMP.Net
         PlayerProfileSync = 40,
         InstanceChanged = 41,
         ClientBreakCrateRequest = 42,
-        PlotCropPlanted = 43
+        PlotCropPlanted = 43,
+        ActorSpawnQuery = 44,
+        WorldModelSync = 45,
+        WorldReplicaSync = 46,
+        HostMigrationNotice = 47,
+        ExchangeSync = 48,
+        ExchangeSelectOffer = 49
     }
 }

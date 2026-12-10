@@ -58,16 +58,41 @@ namespace SlimeRancherMP.Game.Sync
             try
             {
                 byte[] bytes = File.ReadAllBytes(path);
+                WorldMetadata meta = ImportSidecarBytes(bytes);
+                if (meta != null)
+                {
+                    Plugin.Log.LogInfo(string.Format("[SRMP] Sidecar cargado ({0}): Mundo {1} v{2}, {3} perfiles.",
+                        saveKey, meta.ShortWorldId, meta.SaveVersion, _profilesByUuid.Count));
+                }
+                return meta;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[SRMP] Error leyendo sidecar " + saveKey + ": " + ex.Message);
+                return null;
+            }
+        }
+
+        public WorldMetadata ImportSidecarBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 8) return null;
+            try
+            {
                 using (PacketReader pr = new PacketReader(bytes))
                 {
                     int fmt = pr.ReadInt32();
-                    if (fmt != 1) return null;
+                    if (fmt != 1 && fmt != 2) return null;
 
                     WorldMetadata meta = new WorldMetadata();
                     meta.WorldUUID = pr.ReadString();
                     meta.WorldToken = pr.ReadString();
                     meta.SaveVersion = pr.ReadInt32();
                     meta.CloudSyncEnabled = pr.ReadBool();
+                    if (fmt >= 2)
+                    {
+                        meta.BaseCloudVersion = pr.ReadInt32();
+                        meta.LastHostPlayerUuid = pr.ReadString();
+                    }
 
                     int count = pr.ReadInt32();
                     _profilesByUuid.Clear();
@@ -79,16 +104,81 @@ namespace SlimeRancherMP.Game.Sync
                             _profilesByUuid[p.PlayerUuid] = p;
                         }
                     }
-
-                    Plugin.Log.LogInfo(string.Format("[SRMP] Sidecar cargado ({0}): Mundo {1}, {2} perfiles.",
-                        saveKey, meta.ShortWorldId, _profilesByUuid.Count));
                     return meta;
                 }
             }
             catch (Exception ex)
             {
-                Plugin.Log.LogWarning("[SRMP] Error leyendo sidecar " + saveKey + ": " + ex.Message);
+                Plugin.Log.LogWarning("[SRMP] Error importando bytes de sidecar: " + ex.Message);
                 return null;
+            }
+        }
+
+        public void CaptureHostProfileIntoCache()
+        {
+            if (!SessionAuthority.IsLocalAuthority || !WorldSyncController.IsInWorld()) return;
+            PlayerProfileData hostProfile = CaptureLocalProfile();
+            if (hostProfile != null && !string.IsNullOrEmpty(hostProfile.PlayerUuid))
+            {
+                _profilesByUuid[hostProfile.PlayerUuid] = hostProfile;
+            }
+            if (SessionIdentity.CurrentWorld != null)
+            {
+                SessionIdentity.CurrentWorld.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
+            }
+        }
+
+        /// <summary>
+        /// If a different player loads a replicated/cloud save as Host (LastHostPlayerUuid != LocalPlayerUuid),
+        /// applies this player's personal Vacpack/upgrades/position from the sidecar so they do not inherit the previous Host's gear.
+        /// </summary>
+        public void ApplyHostProfileIfSwitched(WorldMetadata loadedMeta)
+        {
+            if (loadedMeta == null || !WorldSyncController.IsInWorld()) return;
+            if (string.IsNullOrEmpty(loadedMeta.LastHostPlayerUuid)) return;
+            if (loadedMeta.LastHostPlayerUuid == SessionIdentity.LocalPlayerUuid) return;
+
+            PlayerProfileData myProfile;
+            if (_profilesByUuid.TryGetValue(SessionIdentity.LocalPlayerUuid, out myProfile) && myProfile != null)
+            {
+                Plugin.Log.LogInfo("[SRMP] Host diferente detectado (anterior "
+                    + (loadedMeta.LastHostPlayerUuid.Length >= 8 ? loadedMeta.LastHostPlayerUuid.Substring(0, 8) : loadedMeta.LastHostPlayerUuid)
+                    + "); restaurando perfil personal del nuevo Host.");
+                ApplyLocalProfile(myProfile);
+            }
+            else
+            {
+                PlayerProfileData fresh = CreateFreshDefaultProfile(SessionIdentity.LocalPlayerUuid);
+                _profilesByUuid[SessionIdentity.LocalPlayerUuid] = fresh;
+                ApplyLocalProfile(fresh);
+            }
+            loadedMeta.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
+        }
+
+        public byte[] SerializeSidecarBytes(WorldMetadata meta)
+        {
+            if (meta == null) return new byte[0];
+            if (SessionAuthority.IsLocalAuthority && WorldSyncController.IsInWorld())
+            {
+                CaptureHostProfileIntoCache();
+            }
+
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteInt32(2); // format v2: includes BaseCloudVersion, LastHostPlayerUuid, and Host profile
+                pw.WriteString(meta.WorldUUID ?? string.Empty);
+                pw.WriteString(meta.WorldToken ?? string.Empty);
+                pw.WriteInt32(meta.SaveVersion);
+                pw.WriteBool(meta.CloudSyncEnabled);
+                pw.WriteInt32(meta.BaseCloudVersion);
+                pw.WriteString(meta.LastHostPlayerUuid ?? string.Empty);
+
+                pw.WriteInt32(_profilesByUuid.Count);
+                foreach (PlayerProfileData p in _profilesByUuid.Values)
+                {
+                    WriteProfile(pw, p);
+                }
+                return pw.ToArray();
             }
         }
 
@@ -107,22 +197,8 @@ namespace SlimeRancherMP.Game.Sync
                     Directory.CreateDirectory(dir);
                 }
 
-                using (PacketWriter pw = PacketWriter.Rent())
-                {
-                    pw.WriteInt32(1); // format v1
-                    pw.WriteString(meta.WorldUUID ?? string.Empty);
-                    pw.WriteString(meta.WorldToken ?? string.Empty);
-                    pw.WriteInt32(meta.SaveVersion);
-                    pw.WriteBool(meta.CloudSyncEnabled);
-
-                    pw.WriteInt32(_profilesByUuid.Count);
-                    foreach (PlayerProfileData p in _profilesByUuid.Values)
-                    {
-                        WriteProfile(pw, p);
-                    }
-
-                    File.WriteAllBytes(path, pw.ToArray());
-                }
+                byte[] bytes = SerializeSidecarBytes(meta);
+                File.WriteAllBytes(path, bytes);
                 _dirty = false;
             }
             catch (Exception ex)

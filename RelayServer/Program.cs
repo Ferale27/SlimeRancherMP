@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
+using System.Text;
 using System.Threading;
 using LiteNetLib;
 using LiteNetLib.Utils;
@@ -25,6 +27,8 @@ namespace SlimeRancherMP.RelayServer
         public const byte MsgDisconnectRelayPeer = 12;
         public const byte MsgRoomClosed = 13;
         public const byte MsgHeartbeat = 14;
+        public const byte MsgClaimRoomHost = 15;
+        public const byte MsgHostMigrated = 16;
     }
 
     internal sealed class ClientSession
@@ -43,6 +47,7 @@ namespace SlimeRancherMP.RelayServer
         public IPEndPoint HostExternal;
         public int NextClientId = 1;
         public DateTime LastActivityUtc = DateTime.UtcNow;
+        public DateTime? HostDisconnectedAtUtc;
         public readonly Dictionary<int, ClientSession> ClientsById = new Dictionary<int, ClientSession>();
     }
 
@@ -57,9 +62,14 @@ namespace SlimeRancherMP.RelayServer
 
         private static NetManager _net;
 
+        private static readonly object CloudLock = new object();
+        private static HttpListener _cloudListener;
+        private static string _cloudDir;
+
         private static void Main(string[] args)
         {
             int port = 27016;
+            int cloudPort = 27017;
             for (int i = 0; i < args.Length - 1; i++)
             {
                 if (string.Equals(args[i], "--port", StringComparison.OrdinalIgnoreCase))
@@ -68,6 +78,14 @@ namespace SlimeRancherMP.RelayServer
                     if (int.TryParse(args[i + 1], out parsed) && parsed > 0 && parsed <= 65535)
                     {
                         port = parsed;
+                    }
+                }
+                else if (string.Equals(args[i], "--cloud-port", StringComparison.OrdinalIgnoreCase))
+                {
+                    int parsedCloud;
+                    if (int.TryParse(args[i + 1], out parsedCloud) && parsedCloud >= 0 && parsedCloud <= 65535)
+                    {
+                        cloudPort = parsedCloud;
                     }
                 }
             }
@@ -100,7 +118,11 @@ namespace SlimeRancherMP.RelayServer
                 return;
             }
 
-            Console.WriteLine("[SRMP Relay] Escuchando en UDP :" + port + " (NAT Punchthrough + Relay Fallback)");
+            Console.WriteLine("[SRMP Relay] Escuchando en UDP :" + port + " (NAT Punchthrough + Relay + Migracion de Host)");
+            if (cloudPort > 0)
+            {
+                StartCloudHttpServer(cloudPort);
+            }
 
             bool running = true;
             Console.CancelKeyPress += delegate (object s, ConsoleCancelEventArgs e)
@@ -109,7 +131,7 @@ namespace SlimeRancherMP.RelayServer
                 running = false;
             };
 
-            DateTime nextCleanup = DateTime.UtcNow.AddSeconds(15);
+            DateTime nextCleanup = DateTime.UtcNow.AddSeconds(3);
             while (running)
             {
                 _net.PollEvents();
@@ -117,13 +139,14 @@ namespace SlimeRancherMP.RelayServer
 
                 if (DateTime.UtcNow >= nextCleanup)
                 {
-                    nextCleanup = DateTime.UtcNow.AddSeconds(15);
+                    nextCleanup = DateTime.UtcNow.AddSeconds(3);
                     CleanupStaleRooms();
                 }
 
                 Thread.Sleep(10);
             }
 
+            StopCloudHttpServer();
             _net.Stop();
         }
 
@@ -226,7 +249,66 @@ namespace SlimeRancherMP.RelayServer
                         }
                     }
                     break;
+
+                case RelayProtocol.MsgClaimRoomHost:
+                    {
+                        string code = reader.AvailableBytes > 0 ? reader.GetString() : "";
+                        HandleClaimRoomHost(peer, code);
+                    }
+                    break;
             }
+        }
+
+        private static void HandleClaimRoomHost(NetPeer candidatePeer, string roomCode)
+        {
+            string norm = (roomCode ?? "").Trim().ToUpperInvariant();
+            RoomState room;
+            if (string.IsNullOrEmpty(norm) || !RoomsByCode.TryGetValue(norm, out room))
+            {
+                HandleCreateRoom(candidatePeer, norm);
+                return;
+            }
+
+            // Only allow takeover when previous host is gone
+            if (room.HostPeer != null && room.HostPeer != candidatePeer && room.HostPeer.ConnectionState == ConnectionState.Connected)
+            {
+                return;
+            }
+
+            ClientSession cs;
+            if (ClientsByPeerId.TryGetValue(candidatePeer.Id, out cs))
+            {
+                ClientsByPeerId.Remove(candidatePeer.Id);
+                room.ClientsById.Remove(cs.ClientId);
+            }
+
+            room.HostPeer = candidatePeer;
+            room.HostInternal = null;
+            room.HostExternal = null;
+            room.HostDisconnectedAtUtc = null;
+            room.LastActivityUtc = DateTime.UtcNow;
+            RoomsByHostPeerId[candidatePeer.Id] = room;
+
+            NetDataWriter created = new NetDataWriter();
+            created.Put(RelayProtocol.MsgRoomCreated);
+            created.Put(room.Code);
+            candidatePeer.Send(created, DeliveryMethod.ReliableOrdered);
+
+            foreach (KeyValuePair<int, ClientSession> kv in room.ClientsById)
+            {
+                ClientSession other = kv.Value;
+                if (other == null || other.Peer == null || other.Peer.ConnectionState != ConnectionState.Connected) continue;
+                other.RelayActive = false;
+                NetDataWriter notify = new NetDataWriter();
+                notify.Put(RelayProtocol.MsgHostMigrated);
+                notify.Put(true);
+                notify.Put(room.Code);
+                notify.Put(other.ClientId);
+                other.Peer.Send(notify, DeliveryMethod.ReliableOrdered);
+            }
+
+            Console.WriteLine("[SRMP Relay] Migracion de Host completada en sala " + room.Code
+                + " -> nuevo Host " + candidatePeer.EndPoint + " (" + room.ClientsById.Count + " clientes)");
         }
 
         private static void HandleCreateRoom(NetPeer hostPeer, string requested)
@@ -388,19 +470,34 @@ namespace SlimeRancherMP.RelayServer
             if (RoomsByHostPeerId.TryGetValue(peer.Id, out hostRoom))
             {
                 RoomsByHostPeerId.Remove(peer.Id);
-                RoomsByCode.Remove(hostRoom.Code);
-                foreach (KeyValuePair<int, ClientSession> kv in hostRoom.ClientsById)
+                hostRoom.HostPeer = null;
+                hostRoom.HostInternal = null;
+                hostRoom.HostExternal = null;
+
+                if (hostRoom.ClientsById.Count > 0)
                 {
-                    ClientSession cs = kv.Value;
-                    if (cs == null || cs.Peer == null) continue;
-                    ClientsByPeerId.Remove(cs.Peer.Id);
-                    if (cs.Peer.ConnectionState == ConnectionState.Connected)
+                    // Keep room alive during 12s grace window so elected client can claim Host without losing room code
+                    hostRoom.HostDisconnectedAtUtc = DateTime.UtcNow;
+                    hostRoom.LastActivityUtc = DateTime.UtcNow;
+                    foreach (KeyValuePair<int, ClientSession> kv in hostRoom.ClientsById)
                     {
-                        NetDataWriter w = new NetDataWriter();
-                        w.Put(RelayProtocol.MsgRoomClosed);
-                        cs.Peer.Send(w, DeliveryMethod.ReliableOrdered);
+                        ClientSession cs = kv.Value;
+                        if (cs == null || cs.Peer == null) continue;
+                        cs.RelayActive = false;
+                        if (cs.Peer.ConnectionState == ConnectionState.Connected)
+                        {
+                            NetDataWriter w = new NetDataWriter();
+                            w.Put(RelayProtocol.MsgHostMigrated);
+                            w.Put(false);
+                            w.Put(hostRoom.Code);
+                            cs.Peer.Send(w, DeliveryMethod.ReliableOrdered);
+                        }
                     }
+                    Console.WriteLine("[SRMP Relay] Host salio de sala " + hostRoom.Code + "; esperando migracion (" + hostRoom.ClientsById.Count + " clientes)...");
+                    return;
                 }
+
+                RoomsByCode.Remove(hostRoom.Code);
                 Console.WriteLine("[SRMP Relay] Sala cerrada: " + hostRoom.Code);
                 return;
             }
@@ -426,14 +523,18 @@ namespace SlimeRancherMP.RelayServer
 
         private static void CleanupStaleRooms()
         {
-            DateTime cutoff = DateTime.UtcNow.AddMinutes(-5);
+            DateTime now = DateTime.UtcNow;
+            DateTime idleCutoff = now.AddMinutes(-5);
+            DateTime migrationCutoff = now.AddSeconds(-12);
             List<RoomState> stale = null;
             foreach (KeyValuePair<string, RoomState> kv in RoomsByCode)
             {
-                if (kv.Value.LastActivityUtc < cutoff)
+                RoomState r = kv.Value;
+                bool expiredMigration = r.HostPeer == null && r.HostDisconnectedAtUtc.HasValue && r.HostDisconnectedAtUtc.Value < migrationCutoff;
+                if (expiredMigration || r.LastActivityUtc < idleCutoff)
                 {
                     if (stale == null) stale = new List<RoomState>();
-                    stale.Add(kv.Value);
+                    stale.Add(r);
                 }
             }
             if (stale == null) return;
@@ -455,6 +556,210 @@ namespace SlimeRancherMP.RelayServer
                     }
                 }
                 room.ClientsById.Clear();
+                Console.WriteLine("[SRMP Relay] Sala expirada/cerrada: " + room.Code);
+            }
+        }
+
+        private static void StartCloudHttpServer(int cloudPort)
+        {
+            try
+            {
+                _cloudDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cloud_worlds");
+                if (!Directory.Exists(_cloudDir)) Directory.CreateDirectory(_cloudDir);
+
+                _cloudListener = new HttpListener();
+                string prefix = "http://+:" + cloudPort + "/";
+                _cloudListener.Prefixes.Add(prefix);
+                try
+                {
+                    _cloudListener.Start();
+                }
+                catch
+                {
+                    _cloudListener = new HttpListener();
+                    prefix = "http://localhost:" + cloudPort + "/";
+                    _cloudListener.Prefixes.Add(prefix);
+                    _cloudListener.Start();
+                }
+
+                Thread t = new Thread(CloudHttpLoop);
+                t.IsBackground = true;
+                t.Start();
+                Console.WriteLine("[SRMP Cloud] Escuchando en " + prefix + " (GET /latest/{WorldUUID}, POST /upload/{WorldUUID})");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[SRMP Cloud] No se pudo iniciar servidor HTTP de nube: " + ex.Message);
+            }
+        }
+
+        private static void StopCloudHttpServer()
+        {
+            if (_cloudListener != null)
+            {
+                try { _cloudListener.Stop(); }
+                catch { }
+                _cloudListener = null;
+            }
+        }
+
+        private static void CloudHttpLoop()
+        {
+            while (_cloudListener != null && _cloudListener.IsListening)
+            {
+                try
+                {
+                    HttpListenerContext ctx = _cloudListener.GetContext();
+                    ThreadPool.QueueUserWorkItem(HandleCloudRequest, ctx);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        }
+
+        private static string SanitizeWorldId(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            StringBuilder sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void HandleCloudRequest(object state)
+        {
+            HttpListenerContext ctx = state as HttpListenerContext;
+            if (ctx == null) return;
+            HttpListenerRequest req = ctx.Request;
+            HttpListenerResponse resp = ctx.Response;
+            try
+            {
+                string path = (req.Url != null ? req.Url.AbsolutePath : "").Trim('/');
+                string[] segs = path.Split('/');
+                if (segs.Length != 2)
+                {
+                    resp.StatusCode = 404;
+                    return;
+                }
+
+                string action = segs[0].ToLowerInvariant();
+                string worldId = SanitizeWorldId(segs[1]);
+                string token = req.Headers["X-SRMP-World-Token"] ?? string.Empty;
+                if (string.IsNullOrEmpty(worldId) || string.IsNullOrEmpty(token))
+                {
+                    resp.StatusCode = 400;
+                    return;
+                }
+
+                string bundlePath = Path.Combine(_cloudDir, worldId + ".bundle");
+                string metaPath = Path.Combine(_cloudDir, worldId + ".meta");
+
+                lock (CloudLock)
+                {
+                    string storedToken = null;
+                    int storedVersion = 0;
+                    if (File.Exists(metaPath))
+                    {
+                        string[] parts = File.ReadAllText(metaPath, Encoding.UTF8).Split('|');
+                        if (parts.Length >= 2)
+                        {
+                            storedToken = parts[0];
+                            int.TryParse(parts[1], out storedVersion);
+                        }
+                    }
+
+                    if (action == "latest" && string.Equals(req.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!File.Exists(bundlePath) || string.IsNullOrEmpty(storedToken))
+                        {
+                            resp.StatusCode = 404;
+                            return;
+                        }
+                        if (!string.Equals(storedToken, token, StringComparison.Ordinal))
+                        {
+                            resp.StatusCode = 403;
+                            return;
+                        }
+                        byte[] data = File.ReadAllBytes(bundlePath);
+                        resp.StatusCode = 200;
+                        resp.Headers["X-SRMP-Save-Version"] = storedVersion.ToString();
+                        resp.ContentType = "application/octet-stream";
+                        resp.ContentLength64 = data.Length;
+                        resp.OutputStream.Write(data, 0, data.Length);
+                        return;
+                    }
+
+                    if (action == "upload" && string.Equals(req.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrEmpty(storedToken) && !string.Equals(storedToken, token, StringComparison.Ordinal))
+                        {
+                            resp.StatusCode = 403;
+                            return;
+                        }
+
+                        int baseVer = 0;
+                        int newVer = 1;
+                        int.TryParse(req.Headers["X-SRMP-Base-Version"] ?? "0", out baseVer);
+                        int.TryParse(req.Headers["X-SRMP-New-Version"] ?? "1", out newVer);
+
+                        if (storedVersion > 0 && storedVersion > baseVer)
+                        {
+                            resp.StatusCode = 409;
+                            resp.Headers["X-SRMP-Save-Version"] = storedVersion.ToString();
+                            return;
+                        }
+
+                        byte[] body;
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                ms.Write(buf, 0, n);
+                                if (ms.Length > 24 * 1024 * 1024)
+                                {
+                                    resp.StatusCode = 413;
+                                    return;
+                                }
+                            }
+                            body = ms.ToArray();
+                        }
+
+                        int finalVer = Math.Max(newVer, storedVersion + 1);
+                        string tmpPath = bundlePath + ".tmp";
+                        File.WriteAllBytes(tmpPath, body);
+                        if (File.Exists(bundlePath)) File.Delete(bundlePath);
+                        File.Move(tmpPath, bundlePath);
+                        File.WriteAllText(metaPath, token + "|" + finalVer, Encoding.UTF8);
+
+                        resp.StatusCode = 200;
+                        resp.Headers["X-SRMP-Save-Version"] = finalVer.ToString();
+                        Console.WriteLine("[SRMP Cloud] Mundo " + worldId + " guardado v" + finalVer + " (" + (body.Length / 1024) + " KB)");
+                        return;
+                    }
+                }
+
+                resp.StatusCode = 404;
+            }
+            catch (Exception ex)
+            {
+                try { resp.StatusCode = 500; }
+                catch { }
+                Console.WriteLine("[SRMP Cloud] Error HTTP: " + ex.Message);
+            }
+            finally
+            {
+                try { resp.Close(); }
+                catch { }
             }
         }
 

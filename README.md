@@ -1,8 +1,8 @@
-# SlimeRancherMP (v0.3.2)
+# SlimeRancherMP (v0.4.0)
 
-Mod cooperativo **desacoplado de Steam** con arquitectura preparada para migración de host, guardado compartido y ranchos instanciados para **Slime Rancher 1** usando **BepInEx 5.4**, **HarmonyX** y **LiteNetLib (UDP)**.
+Mod cooperativo **desacoplado de Steam** con **migración de host en caliente**, replicación P2P/nube y arquitectura preparada para ranchos instanciados para **Slime Rancher 1** usando **BepInEx 5.4**, **HarmonyX** y **LiteNetLib (UDP)**.
 
-La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cada jugador/mundo cuenta con identificadores persistentes (`PlayerUUID`, `WorldUUID`, `InstanceId`). El **Cliente** carga la partida en memoria sin tocar sus archivos locales y conserva su inventario/mejoras personales por `PlayerUUID` (persistidos en sidecar `.srmp`).
+La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cada jugador/mundo cuenta con identificadores persistentes (`PlayerUUID`, `WorldUUID`, `InstanceId`). El **Cliente** carga la partida en memoria sin tocar sus archivos locales, conserva su inventario/mejoras personales por `PlayerUUID` (persistidos en sidecar `.srmp` v2) y, si el Host se desconecta, puede asumir la autoridad **en caliente sin recargar escena** guardando en un slot local dedicado (`SRMP_<ShortWorldId>`).
 
 ---
 
@@ -50,9 +50,9 @@ powershell -ExecutionPolicy Bypass -File .\dev-launch.ps1 -Build
 ## Qué está sincronizado
 
 - **Jugadores y Avatar de Beatrix**: posición, rotación, inclinación de cámara, animación procedural completa (caminar, correr, saltar, jetpack, aterrizaje, succión, disparo con retroceso/FX y sujeción) y etiqueta de nombre.
-- **Actores (Slimes, Plorts, Comida, Cajas, Ornamentos, Juguetes y Ecos)**: simulación autoritativa en el Host con lotes UDP seguros para MTU, reparto justo por jugador, despertar de regiones remotas (`RemoteRegionModule`), marionetas en Cliente (`PuppetActor`) con ownership temporal de Vacpack y tombstones anti-duplicación.
-- **Perfiles por `PlayerUUID` (`.srmp`)**: Vacpack, mejoras personales y última posición guardados por jugador de forma independiente al `.sav` del Host.
-- **Progreso y Mundo (Bloque A)**: llaves compartidas (deltas autoritativos), puertas (`AccessDoor`), Gordos (`GordoEat` sin recompensas duplicadas en Cliente), cápsulas del tesoro (`TreasurePod`) y ranuras de puzle (`PuzzleSlot`).
+- **Actores (Slimes, Plorts, Comida, Cajas, Ornamentos, Juguetes y Ecos)**: simulación autoritativa en el Host con lotes UDP v4 comprimidos ~70% (~13–15 B/actor, hasta 75 actores por paquete), reparto justo por jugador, despertar headless de regiones remotas (`RemoteRegionModule`), marionetas en Cliente (`PuppetActor`) con ownership temporal de Vacpack, expresiones faciales/aura Feral y tombstones anti-duplicación.
+- **Perfiles por `PlayerUUID` (`.srmp` v2) y Continuidad**: Vacpack, mejoras personales y última posición guardados por jugador de forma independiente al `.sav` del Host, replicación P2P periódica (`WorldReplicaSync`), **migración de Host en caliente** (con traspaso de sala en `RelayServer` y vinculación automática a slot local `SRMP_<ShortWorldId>`) y sincronización en la **Nube opcional** (`RelayServer --cloud-port 27017`).
+- **Progreso, Mundo y Máquina de Llamadas (Range Exchange)**: llaves compartidas (deltas autoritativos), puertas (`AccessDoor`), Gordos (`GordoEat` sin recompensas duplicadas en Cliente), cápsulas del tesoro (`TreasurePod`), ranuras de puzle (`PuzzleSlot`), `WorldModel` determinista (economía, clima y tormentas de fuego) y Range Exchange (`ExchangeDirector` + hitos de Ogden/Mochi/Viktor).
 - **Economía, Silos, Cultivos y Gadgets (Bloque B)**: Newbucks compartidos (deltas autoritativos), mercado de Plorts (`EconomyDirector`), Silos (`SiloStorage` / `SiloCatcher`), plantado/retirada de cultivos (`GardenCatcher` / `LandPlot`) y Gadgets (`GadgetSite`).
 - **Ciencia Slime, Mundo y Rancho (Bloque C)**: Refinería, planos e inventario de gadgets (`GadgetDirector`), interruptores (`WorldStateMasterSwitch`), Oasis (`Oasis`), velocidad de comederos (`SlimeFeeder`), pausa independiente sin congelar `Time.timeScale` y avance de tiempo al dormir (`TimeDirector.FastForwardTo`).
 
@@ -60,5 +60,5 @@ powershell -ExecutionPolicy Bypass -File .\dev-launch.ps1 -Build
 
 ## Documentación adicional
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): arquitectura técnica, protocolo binario (`PacketType` 1–43), flujo de red y parches Harmony.
-- [docs/ROADMAP.md](docs/ROADMAP.md): bloques completados y próximos pasos (v0.4.0 Migración de Host/Nube -> v0.5.0 Ranchos Instanciados).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): arquitectura técnica, protocolo binario (`PacketType` 1–49, `ProtocolVersion = 4`), flujo de red y parches Harmony.
+- [docs/ROADMAP.md](docs/ROADMAP.md): bloques completados y próximos pasos (`v0.4.0` completado -> `v0.5.0` Multi-`RegionSetId`, Ranchos Instanciados y `WorldRules`).

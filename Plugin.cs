@@ -19,7 +19,7 @@ namespace SlimeRancherMP
     {
         public const string PluginGuid = "com.ferale.slimeranchermp";
         public const string PluginName = "SlimeRancherMP";
-        public const string PluginVersion = "0.3.2";
+        public const string PluginVersion = "0.4.0";
 
         private static bool _resolverRegistered;
         private static Assembly _liteNetLibAsm;
@@ -106,6 +106,8 @@ namespace SlimeRancherMP
         public ConfigEntry<string> TransportMode { get; private set; }
         public ConfigEntry<string> RelayHost { get; private set; }
         public ConfigEntry<int> RelayPort { get; private set; }
+        public ConfigEntry<string> CloudSyncUrl { get; private set; }
+        public ConfigEntry<bool> CloudSyncDefaultEnabled { get; private set; }
         public ConfigEntry<int> TickRateHz { get; private set; }
         public ConfigEntry<bool> SyncTime { get; private set; }
         public ConfigEntry<bool> SharedMoney { get; private set; }
@@ -194,6 +196,8 @@ namespace SlimeRancherMP
             TransportMode = Config.Bind("Network", "TransportMode", "UDP", "Transporte por defecto: UDP (LiteNetLib) o TCP (LAN clasico).");
             RelayHost = Config.Bind("Network", "RelayHost", "127.0.0.1", "IP o dominio del servidor de salas online (NAT Punchthrough / Relay).");
             RelayPort = Config.Bind("Network", "RelayPort", 27016, "Puerto UDP del servidor de salas online.");
+            CloudSyncUrl = Config.Bind("Cloud", "CloudSyncUrl", "http://127.0.0.1:27017", "URL base opcional del servidor de sincronizacion en la nube (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}).");
+            CloudSyncDefaultEnabled = Config.Bind("Cloud", "CloudSyncDefaultEnabled", false, "Activar sincronizacion en la nube por defecto al crear un mundo nuevo.");
             TickRateHz = Config.Bind("Network", "TickRateHz", 20, "Frecuencia de envio de posicion del jugador (5-60 Hz).");
 
             SyncTime = Config.Bind("Sync", "SyncTime", true, "Sincronizar la hora del mundo desde el host.");

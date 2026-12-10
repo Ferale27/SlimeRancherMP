@@ -30,6 +30,7 @@ $refs = @(
     "$managedDir\UnityEngine.AudioModule.dll",
     "$managedDir\UnityEngine.UIModule.dll",
     "$managedDir\UnityEngine.AnimationModule.dll",
+    "$managedDir\UnityEngine.ParticleSystemModule.dll",
     "$srcDir\lib\LiteNetLib.dll"
 )
 

@@ -8,7 +8,7 @@ namespace SlimeRancherMP.Net
 {
     public sealed class NetPacket
     {
-        public const int ProtocolVersion = 3;
+        public const int ProtocolVersion = 4;
         public const int MaxPacketBytes = 16 * 1024 * 1024; // 16 MB guard for full WorldSaveData
 
         public PacketType Type;
@@ -92,12 +92,108 @@ namespace SlimeRancherMP.Net
             _ms.SetLength(0);
         }
 
+        public const float PosQuantStep = 0.0025f; // 2.5 mm resolution, covers +/-81.9175 m per axis
+        public const float PosQuantInvStep = 400f;
+        public const float QuatMaxComp = 0.70710678f;
+        private const float QuatInvRange = 1023f / (2f * QuatMaxComp);
+        public const float QuatDecodeStep = (2f * QuatMaxComp) / 1023f;
+
+        public int Length
+        {
+            get
+            {
+                _bw.Flush();
+                return (int)_ms.Length;
+            }
+        }
+
         public void WriteByte(byte v) { _bw.Write(v); }
+        public void WriteSByte(sbyte v) { _bw.Write(v); }
         public void WriteBool(bool v) { _bw.Write(v); }
+        public void WriteInt16(short v) { _bw.Write(v); }
+        public void WriteUInt16(ushort v) { _bw.Write(v); }
         public void WriteInt32(int v) { _bw.Write(v); }
+        public void WriteUInt32(uint v) { _bw.Write(v); }
         public void WriteInt64(long v) { _bw.Write(v); }
         public void WriteSingle(float v) { _bw.Write(v); }
         public void WriteDouble(double v) { _bw.Write(v); }
+
+        public void WriteVarUInt64(ulong v)
+        {
+            while (v >= 0x80UL)
+            {
+                _bw.Write((byte)((v & 0x7FUL) | 0x80UL));
+                v >>= 7;
+            }
+            _bw.Write((byte)v);
+        }
+
+        public static int GetVarUInt64Size(ulong v)
+        {
+            int n = 1;
+            while (v >= 0x80UL)
+            {
+                v >>= 7;
+                n++;
+            }
+            return n;
+        }
+
+        public void WriteQuantizedOffset(Vector3 pos, Vector3 origin)
+        {
+            short dx = (short)Mathf.Clamp(Mathf.RoundToInt((pos.x - origin.x) * PosQuantInvStep), -32767, 32767);
+            short dy = (short)Mathf.Clamp(Mathf.RoundToInt((pos.y - origin.y) * PosQuantInvStep), -32767, 32767);
+            short dz = (short)Mathf.Clamp(Mathf.RoundToInt((pos.z - origin.z) * PosQuantInvStep), -32767, 32767);
+            _bw.Write(dx);
+            _bw.Write(dy);
+            _bw.Write(dz);
+        }
+
+        public void WriteCompressedQuaternion(Quaternion q)
+        {
+            float sqr = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (sqr < 1e-8f)
+            {
+                q = Quaternion.identity;
+            }
+            else if (Mathf.Abs(sqr - 1f) > 1e-4f)
+            {
+                float inv = 1f / Mathf.Sqrt(sqr);
+                q.x *= inv;
+                q.y *= inv;
+                q.z *= inv;
+                q.w *= inv;
+            }
+
+            float ax = Mathf.Abs(q.x);
+            float ay = Mathf.Abs(q.y);
+            float az = Mathf.Abs(q.z);
+            float aw = Mathf.Abs(q.w);
+            uint maxIdx = 3;
+            float maxVal = aw;
+            if (ax > maxVal) { maxVal = ax; maxIdx = 0; }
+            if (ay > maxVal) { maxVal = ay; maxIdx = 1; }
+            if (az > maxVal) { maxVal = az; maxIdx = 2; }
+
+            float sign = 1f;
+            if (maxIdx == 0 && q.x < 0f) sign = -1f;
+            else if (maxIdx == 1 && q.y < 0f) sign = -1f;
+            else if (maxIdx == 2 && q.z < 0f) sign = -1f;
+            else if (maxIdx == 3 && q.w < 0f) sign = -1f;
+
+            float c0, c1, c2;
+            if (maxIdx == 0) { c0 = q.y * sign; c1 = q.z * sign; c2 = q.w * sign; }
+            else if (maxIdx == 1) { c0 = q.x * sign; c1 = q.z * sign; c2 = q.w * sign; }
+            else if (maxIdx == 2) { c0 = q.x * sign; c1 = q.y * sign; c2 = q.w * sign; }
+            else { c0 = q.x * sign; c1 = q.y * sign; c2 = q.z * sign; }
+
+            uint q0 = (uint)Mathf.Clamp(Mathf.RoundToInt((c0 + QuatMaxComp) * QuatInvRange), 0, 1023);
+            uint q1 = (uint)Mathf.Clamp(Mathf.RoundToInt((c1 + QuatMaxComp) * QuatInvRange), 0, 1023);
+            uint q2 = (uint)Mathf.Clamp(Mathf.RoundToInt((c2 + QuatMaxComp) * QuatInvRange), 0, 1023);
+
+            uint packed = (maxIdx << 30) | (q0 << 20) | (q1 << 10) | q2;
+            _bw.Write(packed);
+        }
 
         public void WriteString(string v)
         {
@@ -197,11 +293,55 @@ namespace SlimeRancherMP.Net
         }
 
         public byte ReadByte() { return _br.ReadByte(); }
+        public sbyte ReadSByte() { return _br.ReadSByte(); }
         public bool ReadBool() { return _br.ReadBoolean(); }
+        public short ReadInt16() { return _br.ReadInt16(); }
+        public ushort ReadUInt16() { return _br.ReadUInt16(); }
         public int ReadInt32() { return _br.ReadInt32(); }
+        public uint ReadUInt32() { return _br.ReadUInt32(); }
         public long ReadInt64() { return _br.ReadInt64(); }
         public float ReadSingle() { return _br.ReadSingle(); }
         public double ReadDouble() { return _br.ReadDouble(); }
+
+        public ulong ReadVarUInt64()
+        {
+            ulong result = 0UL;
+            int shift = 0;
+            while (shift < 64)
+            {
+                byte b = _br.ReadByte();
+                result |= ((ulong)(b & 0x7F)) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+            }
+            return result;
+        }
+
+        public Vector3 ReadQuantizedOffset(Vector3 origin)
+        {
+            short dx = _br.ReadInt16();
+            short dy = _br.ReadInt16();
+            short dz = _br.ReadInt16();
+            return new Vector3(
+                origin.x + dx * PacketWriter.PosQuantStep,
+                origin.y + dy * PacketWriter.PosQuantStep,
+                origin.z + dz * PacketWriter.PosQuantStep);
+        }
+
+        public Quaternion ReadCompressedQuaternion()
+        {
+            uint packed = _br.ReadUInt32();
+            uint maxIdx = (packed >> 30) & 3U;
+            float c0 = ((packed >> 20) & 1023U) * PacketWriter.QuatDecodeStep - PacketWriter.QuatMaxComp;
+            float c1 = ((packed >> 10) & 1023U) * PacketWriter.QuatDecodeStep - PacketWriter.QuatMaxComp;
+            float c2 = (packed & 1023U) * PacketWriter.QuatDecodeStep - PacketWriter.QuatMaxComp;
+            float sq = 1f - (c0 * c0 + c1 * c1 + c2 * c2);
+            float d = sq > 0f ? Mathf.Sqrt(sq) : 0f;
+            if (maxIdx == 0) return new Quaternion(d, c0, c1, c2);
+            if (maxIdx == 1) return new Quaternion(c0, d, c1, c2);
+            if (maxIdx == 2) return new Quaternion(c0, c1, d, c2);
+            return new Quaternion(c0, c1, c2, d);
+        }
 
         public string ReadString()
         {

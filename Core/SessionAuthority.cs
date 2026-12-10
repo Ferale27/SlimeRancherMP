@@ -157,6 +157,38 @@ namespace SlimeRancherMP.Core
             return null;
         }
 
+        public static int MemberCount { get { return _members.Count; } }
+
+        /// <summary>
+        /// Promotes the local client to authoritative host in-place (for Live Host Migration),
+        /// removing the previous authority from the deterministic member list.
+        /// </summary>
+        public static void PromoteLocalToAuthority(string previousAuthorityUuid)
+        {
+            if (!string.IsNullOrEmpty(previousAuthorityUuid) && previousAuthorityUuid != SessionIdentity.LocalPlayerUuid)
+            {
+                UnregisterMemberByUuid(previousAuthorityUuid);
+            }
+            AuthorityPlayerUuid = SessionIdentity.LocalPlayerUuid;
+            _isTransportClient = false;
+            IsSessionActive = true;
+
+            int maxSeq = LocalJoinSeq;
+            for (int i = 0; i < _members.Count; i++)
+            {
+                if (_members[i].JoinSeq > maxSeq) maxSeq = _members[i].JoinSeq;
+                if (_members[i].PlayerUuid == SessionIdentity.LocalPlayerUuid)
+                {
+                    _members[i].PeerId = 0;
+                }
+            }
+            NextJoinSeq = Math.Max(NextJoinSeq, maxSeq + 1);
+            if (SessionIdentity.CurrentWorld != null)
+            {
+                SessionIdentity.CurrentWorld.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
+            }
+        }
+
         public static void SetAuthority(string newAuthorityUuid)
         {
             if (!string.IsNullOrEmpty(newAuthorityUuid))

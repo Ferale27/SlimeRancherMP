@@ -14,8 +14,8 @@ namespace SlimeRancherMP.UI
         private bool _showMenu = false;
         private bool _showQaTools = false;
         private bool _chatFocused = false;
-        private Rect _windowRect = new Rect(30, 120, 440, 560);
-        private Rect _qaWindowRect = new Rect(485, 120, 300, 340);
+        private Rect _windowRect = new Rect(30, 80, 440, 640);
+        private Rect _qaWindowRect = new Rect(485, 80, 300, 340);
         private Vector2 _chatScroll;
         private Vector2 _playersScroll;
 
@@ -23,6 +23,7 @@ namespace SlimeRancherMP.UI
         private string _portInput = "27015";
         private string _relayHostInput = "127.0.0.1";
         private string _relayPortInput = "27016";
+        private string _cloudUrlInput = "http://127.0.0.1:27017";
         private string _roomCodeInput = "";
         private int _connTab = 1; // 0 = Sala Online, 1 = UDP Directo, 2 = TCP LAN
         private string _nameInput = "Beatrix";
@@ -43,6 +44,7 @@ namespace SlimeRancherMP.UI
                 _portInput = Plugin.Instance.EffectivePort.ToString();
                 _relayHostInput = Plugin.Instance.RelayHost.Value;
                 _relayPortInput = Plugin.Instance.RelayPort.Value.ToString();
+                _cloudUrlInput = Plugin.Instance.CloudSyncUrl.Value;
                 if (string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase))
                 {
                     _connTab = 2;
@@ -202,8 +204,10 @@ namespace SlimeRancherMP.UI
             if (SessionAuthority.IsSessionActive)
             {
                 string authTag = SessionAuthority.IsLocalAuthority ? "TU (Autoridad)" : SessionAuthority.ShortAuthorityId;
-                GUILayout.Label(string.Format("Mundo: <b>{0}</b> | Instancia: <b>{1}</b> | Autoridad: <b>{2}</b>",
+                int saveVer = SessionIdentity.CurrentWorld != null ? SessionIdentity.CurrentWorld.SaveVersion : 0;
+                GUILayout.Label(string.Format("Mundo: <b>{0}</b> (v{1}) | Instancia: <b>{2}</b> | Autoridad: <b>{3}</b>",
                     SessionIdentity.CurrentWorld != null ? SessionIdentity.CurrentWorld.ShortWorldId : "--------",
+                    saveVer,
                     SessionIdentity.LocalInstanceId,
                     authTag));
             }
@@ -316,6 +320,13 @@ namespace SlimeRancherMP.UI
             {
                 net.Shutdown();
             }
+            if (net.Role == NetworkRole.Host && net.PlayerCount > 1)
+            {
+                if (GUILayout.Button("Ceder Host (Migrar)", GUILayout.Height(24)))
+                {
+                    net.RequestTransferHost();
+                }
+            }
             if (net.Role == NetworkRole.Client)
             {
                 if (GUILayout.Button("Reconectar", GUILayout.Height(24)))
@@ -325,6 +336,54 @@ namespace SlimeRancherMP.UI
             }
             GUI.enabled = true;
             GUILayout.EndHorizontal();
+
+            // Optional Cloud Sync controls
+            if (cfg != null)
+            {
+                GUILayout.Space(4);
+                bool cloudToggleVal = SessionAuthority.IsSessionActive && SessionIdentity.CurrentWorld != null
+                    ? SessionIdentity.CurrentWorld.CloudSyncEnabled
+                    : cfg.CloudSyncDefaultEnabled.Value;
+                bool newCloudToggle = GUILayout.Toggle(cloudToggleVal, " Sincronizacion en la Nube (opcional)");
+                if (newCloudToggle != cloudToggleVal)
+                {
+                    cfg.CloudSyncDefaultEnabled.Value = newCloudToggle;
+                    cfg.Config.Save();
+                    if (SessionAuthority.IsLocalAuthority && SessionIdentity.CurrentWorld != null)
+                    {
+                        SessionIdentity.CurrentWorld.CloudSyncEnabled = newCloudToggle;
+                        if (WorldSyncController.Instance != null) WorldSyncController.Instance.SaveHostSidecarNow();
+                    }
+                }
+                if (newCloudToggle)
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Nube:", GUILayout.Width(42));
+                    string newCloudUrl = GUILayout.TextField(_cloudUrlInput, 128);
+                    if (newCloudUrl != _cloudUrlInput)
+                    {
+                        _cloudUrlInput = newCloudUrl;
+                        cfg.CloudSyncUrl.Value = _cloudUrlInput.Trim();
+                        cfg.Config.Save();
+                    }
+                    GUILayout.EndHorizontal();
+
+                    GUILayout.BeginHorizontal();
+                    GUI.enabled = !CloudSyncClient.IsBusy && SessionAuthority.IsLocalAuthority && WorldSyncController.IsInWorld();
+                    if (GUILayout.Button("Subir a Nube", GUILayout.Height(22)))
+                    {
+                        if (WorldSyncController.Instance != null) WorldSyncController.Instance.TriggerManualCloudUpload();
+                    }
+                    GUI.enabled = !CloudSyncClient.IsBusy && SessionIdentity.CurrentWorld != null && !string.IsNullOrEmpty(SessionIdentity.CurrentWorld.WorldUUID);
+                    if (GUILayout.Button("Descargar Nube", GUILayout.Height(22)))
+                    {
+                        if (WorldSyncController.Instance != null) WorldSyncController.Instance.TriggerManualCloudDownload();
+                    }
+                    GUI.enabled = true;
+                    GUILayout.EndHorizontal();
+                    GUILayout.Label("<i>Nube: " + CloudSyncClient.LastStatus + "</i>");
+                }
+            }
 
             if (GUILayout.Button(_showQaTools ? "Ocultar Herramientas QA" : "Mostrar Herramientas QA (Pruebas)", GUILayout.Height(24)))
             {

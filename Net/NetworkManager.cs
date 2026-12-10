@@ -71,10 +71,14 @@ namespace SlimeRancherMP.Net
         private int _lastRelayPort;
         private string _lastRoomCode;
         private string _sessionClientUuid;
+        private bool _awaitingHostMigration;
+        private float _migrationDeadline;
+        private bool _isHotMigrationReconnect;
 
         public IEnumerable<RemotePlayerInfo> RemotePlayers { get { return _players.Values; } }
         public int PlayerCount { get { return IsConnectedOrHosting ? (1 + _players.Count) : 0; } }
         public List<ChatEntry> ChatLog { get { return _chatLog; } }
+        public bool IsMigratingHost { get { return _awaitingHostMigration; } }
 
         private void Awake()
         {
@@ -108,8 +112,10 @@ namespace SlimeRancherMP.Net
             }
             if (meta == null)
             {
-                meta = WorldMetadata.CreateNew(false);
+                bool cloudEnabled = Plugin.Instance != null && Plugin.Instance.CloudSyncDefaultEnabled.Value;
+                meta = WorldMetadata.CreateNew(cloudEnabled);
             }
+            meta.LastHostPlayerUuid = SessionIdentity.LocalPlayerUuid;
             SessionAuthority.BeginAsHost(meta, hostName);
             if (WorldSyncController.Instance != null)
             {
@@ -244,6 +250,8 @@ namespace SlimeRancherMP.Net
             ClearAllRemotePlayers();
             LocalPlayerId = 0;
             _handshakeDone = false;
+            _awaitingHostMigration = false;
+            _isHotMigrationReconnect = false;
             CurrentPingMs = 0;
             StatusMessage = "Desconectado";
             SessionAuthority.Reset();
@@ -316,15 +324,61 @@ namespace SlimeRancherMP.Net
             }
         }
 
+        public bool RequestTransferHost()
+        {
+            if (!SessionAuthority.IsLocalAuthority || _players.Count == 0)
+            {
+                AddSystemChat("No hay otro jugador conectado para ceder el Host.");
+                return false;
+            }
+            AuthorityMember next = SessionAuthority.GetNextAuthorityCandidate();
+            if (next == null)
+            {
+                AddSystemChat("No hay candidato valido para migracion de Host.");
+                return false;
+            }
+
+            if (WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.SaveHostSidecarNow();
+            }
+
+            using (PacketWriter pw = PacketWriter.Rent())
+            {
+                pw.WriteString(next.PlayerUuid ?? string.Empty);
+                pw.WriteString(next.Name ?? string.Empty);
+                SendReliable(PacketType.HostMigrationNotice, pw.ToArray(), -1);
+            }
+            AddSystemChat("Cediendo autoridad de Host a " + next.Name + "...");
+            Shutdown();
+            return true;
+        }
+
         private void Update()
         {
             if (!IsConnectedOrHosting) return;
+
+            if (_awaitingHostMigration && Time.realtimeSinceStartup >= _migrationDeadline)
+            {
+                _awaitingHostMigration = false;
+                _isHotMigrationReconnect = false;
+                AddSystemChat("Tiempo de espera de migracion de Host agotado.");
+                Shutdown();
+                return;
+            }
 
             _transport.DrainEvents(_events);
             for (int i = 0; i < _events.Count; i++)
             {
                 if (!IsConnectedOrHosting) break;
-                ProcessEvent(_events[i]);
+                try
+                {
+                    ProcessEvent(_events[i]);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogError("[SRMP] Excepcion procesando evento de red (" + _events[i].Kind + "): " + ex);
+                }
             }
 
             if (_transport.Role == NetworkRole.Client && _handshakeDone && Time.realtimeSinceStartup >= _nextPingTime)
@@ -349,8 +403,27 @@ namespace SlimeRancherMP.Net
                     break;
 
                 case TransportEvent.EventKind.ClientDisconnected:
-                    AddSystemChat(ev.Message ?? "Desconectado del servidor.");
-                    Shutdown();
+                    if (!TryHandleHostLossMigration(ev.Message))
+                    {
+                        AddSystemChat(ev.Message ?? "Desconectado del servidor.");
+                        Shutdown();
+                    }
+                    break;
+
+                case TransportEvent.EventKind.HostMigrated:
+                    if (ev.PeerId == 0)
+                    {
+                        if (!TryHandleHostLossMigration("El Host se desconecto."))
+                        {
+                            AddSystemChat("El Host se desconecto.");
+                            Shutdown();
+                        }
+                    }
+                    else
+                    {
+                        StatusMessage = "Reconectando al nuevo Host en sala " + (ev.Message ?? _lastRoomCode) + "...";
+                        AddSystemChat("Nuevo Host listo en sala " + (ev.Message ?? _lastRoomCode) + "; reconectando en caliente...");
+                    }
                     break;
 
                 case TransportEvent.EventKind.PeerConnected:
@@ -383,16 +456,111 @@ namespace SlimeRancherMP.Net
             }
         }
 
+        private bool TryHandleHostLossMigration(string reason)
+        {
+            if (!SessionAuthority.IsClientMode) return false;
+            if (WorldSyncController.Instance == null || !WorldSyncController.IsInWorld() || !WorldSyncController.Instance.IsClientWorldReady)
+            {
+                return false;
+            }
+
+            AuthorityMember nextCandidate = SessionAuthority.GetNextAuthorityCandidate();
+            if (nextCandidate == null) return false;
+
+            string oldAuthorityUuid = SessionAuthority.AuthorityPlayerUuid;
+            RemotePlayerInfo oldHost = FindPlayerByUuid(oldAuthorityUuid);
+            if (oldHost != null)
+            {
+                RemoveRemotePlayer(oldHost.PlayerId);
+            }
+
+            if (nextCandidate.PlayerUuid == SessionIdentity.LocalPlayerUuid)
+            {
+                // Promote this client to authoritative Host in-place without reloading the scene!
+                SessionAuthority.PromoteLocalToAuthority(oldAuthorityUuid);
+                WorldSyncController.Instance.PromoteClientWorldToAuthority();
+
+                // Remove stale client entries; remaining peers will reconnect to us with fresh PeerIds
+                ClearAllRemotePlayers();
+
+                bool promotedTransport = false;
+                string err = null;
+                if (_lastWasOnlineRoom && _transport == _udpTransport && !string.IsNullOrEmpty(_lastRoomCode))
+                {
+                    promotedTransport = _udpTransport.PromoteClientToOnlineHost(_lastRoomCode, out err);
+                }
+                else
+                {
+                    int targetPort = _lastHostPort > 0 ? _lastHostPort : 27015;
+                    promotedTransport = _transport.StartHost(targetPort, out err);
+                    if (!promotedTransport)
+                    {
+                        promotedTransport = _transport.StartHost(targetPort + 1, out err);
+                    }
+                }
+
+                if (!promotedTransport)
+                {
+                    AddSystemChat("No se pudo abrir transporte como nuevo Host: " + (err ?? "error desconocido"));
+                    return false;
+                }
+
+                LocalPlayerId = 1;
+                _handshakeDone = true;
+                _awaitingHostMigration = false;
+                _isHotMigrationReconnect = false;
+                CurrentPingMs = 0;
+
+                string shortWorld = SessionIdentity.CurrentWorld != null ? SessionIdentity.CurrentWorld.ShortWorldId : "--------";
+                StatusMessage = _lastWasOnlineRoom
+                    ? ("Host Online (Migrado) | Sala: " + _lastRoomCode)
+                    : ("Host (Migrado " + shortWorld + ")");
+                AddSystemChat("Migracion de Host en caliente completada: ahora eres la Autoridad del mundo!");
+                Plugin.Log.LogInfo("[SRMP] Cliente promovido a Host en caliente sin recargar escena.");
+
+                try
+                {
+                    if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null)
+                    {
+                        GameContext.Instance.AutoSaveDirector.SaveAllNow();
+                    }
+                }
+                catch (Exception saveEx)
+                {
+                    Plugin.Log.LogWarning("[SRMP] No se pudo escribir el guardado local inicial tras migracion: " + saveEx.Message);
+                }
+                return true;
+            }
+
+            // Another peer is the elected candidate; if in Online Room mode, stay in-world and wait for Relay handover
+            if (_lastWasOnlineRoom && _transport == _udpTransport && _udpTransport.IsRunning)
+            {
+                SessionAuthority.UnregisterMemberByUuid(oldAuthorityUuid);
+                _awaitingHostMigration = true;
+                _isHotMigrationReconnect = true;
+                _handshakeDone = false;
+                _migrationDeadline = Time.realtimeSinceStartup + 12.0f;
+                StatusMessage = "Migrando Host a " + nextCandidate.Name + "...";
+                AddSystemChat("Host desconectado. Esperando migracion en caliente hacia " + nextCandidate.Name + "...");
+                return true;
+            }
+
+            return false;
+        }
+
         private void SendHandshake()
         {
-            StatusMessage = "Conectado, esperando handshake...";
+            StatusMessage = _isHotMigrationReconnect ? "Reconectando al nuevo Host..." : "Conectado, esperando handshake...";
             string name = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             string uuidToSend = !string.IsNullOrEmpty(_sessionClientUuid) ? _sessionClientUuid : SessionIdentity.LocalPlayerUuid;
+            string currentWorldUuid = (SessionIdentity.CurrentWorld != null) ? (SessionIdentity.CurrentWorld.WorldUUID ?? string.Empty) : string.Empty;
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(NetPacket.ProtocolVersion);
                 pw.WriteString(uuidToSend);
                 pw.WriteString(name);
+                pw.WriteBool(_isHotMigrationReconnect);
+                pw.WriteString(currentWorldUuid);
                 _transport.SendToServer(PacketType.Handshake, pw.ToArray(), true);
             }
         }
@@ -451,6 +619,9 @@ namespace SlimeRancherMP.Net
                     case PacketType.Pong:
                         HandlePong(pr);
                         break;
+                    case PacketType.HostMigrationNotice:
+                        HandleHostMigrationNotice(pr);
+                        break;
                     default:
                         if (WorldSyncController.Instance != null)
                         {
@@ -461,12 +632,21 @@ namespace SlimeRancherMP.Net
             }
         }
 
+        private void HandleHostMigrationNotice(PacketReader pr)
+        {
+            string targetUuid = pr.ReadString();
+            string targetName = pr.ReadString();
+            AddSystemChat("Aviso de migracion: el Host cede autoridad a " + (string.IsNullOrEmpty(targetName) ? targetUuid : targetName) + ".");
+        }
+
         private void HandleHandshakeServer(int peerId, PacketReader pr)
         {
             if (_transport.Role != NetworkRole.Host) return;
             int version = pr.ReadInt32();
             string peerUuid = pr.ReadString();
             string peerName = pr.ReadString();
+            bool isHotMigration = pr.HasBytes(1) && pr.ReadBool();
+            string peerWorldUuid = pr.HasBytes(2) ? pr.ReadString() : string.Empty;
 
             if (version != NetPacket.ProtocolVersion)
             {
@@ -532,6 +712,7 @@ namespace SlimeRancherMP.Net
             }
 
             WorldMetadata meta = SessionIdentity.CurrentWorld ?? new WorldMetadata();
+            bool skipSaveReload = isHotMigration && !string.IsNullOrEmpty(peerWorldUuid) && peerWorldUuid == meta.WorldUUID;
 
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -543,6 +724,10 @@ namespace SlimeRancherMP.Net
                 pw.WriteString(SessionAuthority.AuthorityPlayerUuid);
                 pw.WriteDouble(worldTime);
                 pw.WriteInt32(currency);
+                pw.WriteBool(skipSaveReload);
+                pw.WriteString(meta.WorldToken ?? string.Empty);
+                pw.WriteInt32(meta.BaseCloudVersion);
+                pw.WriteBool(meta.CloudSyncEnabled);
 
                 int otherCount = 1; // Local authority
                 foreach (RemotePlayerInfo other in _players.Values)
@@ -588,7 +773,15 @@ namespace SlimeRancherMP.Net
             {
                 if (WorldSyncController.IsInWorld())
                 {
-                    WorldSyncController.Instance.SendInitialWorldToPeer(peerId, peerUuid);
+                    if (skipSaveReload)
+                    {
+                        WorldSyncController.Instance.SendWorldModelToPeer(peerId);
+                        AddSystemChat(newPlayer.Name + " reconectado en caliente tras migracion.");
+                    }
+                    else
+                    {
+                        WorldSyncController.Instance.SendInitialWorldToPeer(peerId, peerUuid);
+                    }
                 }
                 else
                 {
@@ -608,6 +801,10 @@ namespace SlimeRancherMP.Net
             string authorityUuid = pr.ReadString();
             double worldTime = pr.ReadDouble();
             int currency = pr.ReadInt32();
+            bool hotReconnect = pr.ReadBool();
+            string worldToken = pr.ReadString();
+            int baseCloudVersion = pr.ReadInt32();
+            bool cloudEnabled = pr.ReadBool();
             int count = pr.ReadInt32();
 
             if (!string.IsNullOrEmpty(assignedUuid))
@@ -619,8 +816,20 @@ namespace SlimeRancherMP.Net
                 }
             }
 
+            if (hotReconnect)
+            {
+                ClearAllRemotePlayers();
+            }
+
             string localName = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             SessionAuthority.BeginAsClient(worldUuid, saveVersion, authorityUuid, localJoinSeq, localName);
+            if (SessionIdentity.CurrentWorld != null)
+            {
+                SessionIdentity.CurrentWorld.WorldToken = worldToken ?? string.Empty;
+                SessionIdentity.CurrentWorld.BaseCloudVersion = baseCloudVersion;
+                SessionIdentity.CurrentWorld.CloudSyncEnabled = cloudEnabled;
+                SessionIdentity.CurrentWorld.LastHostPlayerUuid = authorityUuid ?? string.Empty;
+            }
 
             for (int i = 0; i < count; i++)
             {
@@ -635,12 +844,21 @@ namespace SlimeRancherMP.Net
             }
 
             _handshakeDone = true;
+            _awaitingHostMigration = false;
+            _isHotMigrationReconnect = false;
             StatusMessage = "Conectado (#" + LocalPlayerId + " | Mundo " + SessionIdentity.CurrentWorld.ShortWorldId + ")";
-            AddSystemChat("Conectado como #" + LocalPlayerId + " (Mundo " + SessionIdentity.CurrentWorld.ShortWorldId + ").");
+            Plugin.Log.LogInfo("[SRMP] HandshakeAck recibido: LocalPlayerId=#" + LocalPlayerId + ", Mundo=" + SessionIdentity.CurrentWorld.ShortWorldId + ", hotReconnect=" + hotReconnect);
+            AddSystemChat(hotReconnect
+                ? ("Reconectado en caliente al nuevo Host como #" + LocalPlayerId + "!")
+                : ("Conectado como #" + LocalPlayerId + " (Mundo " + SessionIdentity.CurrentWorld.ShortWorldId + ")."));
 
             if (WorldSyncController.Instance != null)
             {
                 WorldSyncController.Instance.ApplyInitialWorldState(worldTime, currency);
+                if (hotReconnect)
+                {
+                    EnsureAllAvatars();
+                }
             }
         }
 

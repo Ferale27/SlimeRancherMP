@@ -433,13 +433,17 @@ namespace SlimeRancherMP.Core
             GameModel gm = GetGameModel();
             if (gm != null)
             {
-                LandPlotModel lpm = gm.GetLandPlotModel(plotId);
-                loc = ResolvePlotLocation(lpm);
-                if (loc != null)
+                Dictionary<string, LandPlotModel> plots = gm.AllLandPlots();
+                LandPlotModel lpm;
+                if (plots != null && plots.TryGetValue(plotId, out lpm) && lpm != null)
                 {
-                    _plots[key] = loc;
-                    IndexPlotDynamicChildren(key, loc);
-                    return loc;
+                    loc = ResolvePlotLocation(lpm);
+                    if (loc != null)
+                    {
+                        _plots[key] = loc;
+                        IndexPlotDynamicChildren(key, loc);
+                        return loc;
+                    }
                 }
             }
 
@@ -523,12 +527,16 @@ namespace SlimeRancherMP.Core
             GameModel gm = GetGameModel();
             if (gm != null)
             {
-                GordoModel model = gm.GetGordoModel(gordoId);
-                g = ResolveComponent<GordoEat>(GordoGameObjField, model);
-                if (g != null)
+                Dictionary<string, GordoModel> gordos = gm.AllGordos();
+                GordoModel model;
+                if (gordos != null && gordos.TryGetValue(gordoId, out model) && model != null)
                 {
-                    _gordos[key] = g;
-                    return g;
+                    g = ResolveComponent<GordoEat>(GordoGameObjField, model);
+                    if (g != null)
+                    {
+                        _gordos[key] = g;
+                        return g;
+                    }
                 }
             }
 
