@@ -193,7 +193,7 @@ namespace SlimeRancherMP
             PlayerName = Config.Bind("Player", "PlayerName", "Beatrix", "Nombre visible para otros jugadores.");
             DefaultIp = Config.Bind("Network", "DefaultIp", "127.0.0.1", "IP por defecto al conectar como cliente.");
             DefaultPort = Config.Bind("Network", "DefaultPort", 27015, "Puerto usado para host/cliente.");
-            TransportMode = Config.Bind("Network", "TransportMode", "UDP", "Transporte por defecto: UDP (LiteNetLib) o TCP (LAN clasico).");
+            TransportMode = Config.Bind("Network", "TransportMode", "STEAM", "Transporte por defecto: STEAM (P2P/Lobbies nativos), UDP (LiteNetLib) o TCP (LAN clasico).");
             RelayHost = Config.Bind("Network", "RelayHost", "127.0.0.1", "IP o dominio del servidor de salas online (NAT Punchthrough / Relay).");
             RelayPort = Config.Bind("Network", "RelayPort", 27016, "Puerto UDP del servidor de salas online.");
             CloudSyncUrl = Config.Bind("Cloud", "CloudSyncUrl", "http://127.0.0.1:27017", "URL base opcional del servidor de sincronizacion en la nube (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}).");

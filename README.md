@@ -37,9 +37,10 @@ powershell -ExecutionPolicy Bypass -File .\dev-launch.ps1 -Build
 
 ## Modos de conexión (`F10`)
 
-1. **Sala Online (UDP + Código + NAT Punchthrough / Relay)**: inicia `RelayServer\bin\SlimeRancherMP.RelayServer.exe` (puerto UDP `27016` por defecto), pulsa **Crear Sala Online** en el Host y comparte el código de sala con tus amigos. Si el NAT bloquea P2P directo, el tráfico cae automáticamente al Relay.
-2. **UDP Directo (LAN / IP directa / ZeroTier / Radmin VPN)**: pulsa **Crear Host** (puerto `27015` por defecto) y en el Cliente introduce la IP del Host -> **Unirse (Cliente)**.
-3. **TCP LAN (clásico)**: respaldo fiable por TCP seleccionable en la pestaña **TCP LAN** del menú `F10`.
+1. **Steam (Internet, recomendado y sin abrir puertos)**: usa los Lobbies y el P2P/Relay nativo de Steamworks del propio Slime Rancher (AppID `433340`, sin Spacewar ni servidores externos). Pulsa **Crear en Steam** y luego **Invitar Amigos de Steam (Shift+Tab)** o comparte el **Código Steam**; tus amigos también pueden hacer clic derecho en tu nombre en Steam -> **Unirse a partida**.
+2. **Sala Online (UDP + Código + NAT Punchthrough / Relay)**: alternativa independiente de Steam para jugar con amigos de Epic/GOG/Game Pass; inicia `RelayServer\bin\SlimeRancherMP.RelayServer.exe` (puerto UDP `27016`), pulsa **Crear Sala Online** y comparte el código.
+3. **UDP Directo (LAN / IP directa / ZeroTier / Radmin VPN)**: pulsa **Crear Host** (puerto `27015` por defecto) y en el Cliente introduce la IP del Host -> **Unirse (Cliente)**.
+4. **TCP LAN (clásico)**: respaldo fiable por TCP seleccionable en la pestaña **TCP LAN** del menú `F10`.
 
 ### Controles
 - **`F10`**: Abrir/cerrar menú Multiplayer (conectar, opciones de sincronización, lista de jugadores, botón **TP**, herramientas QA y chat).

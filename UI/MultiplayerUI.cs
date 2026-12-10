@@ -25,11 +25,13 @@ namespace SlimeRancherMP.UI
         private string _relayPortInput = "27016";
         private string _cloudUrlInput = "http://127.0.0.1:27017";
         private string _roomCodeInput = "";
-        private int _connTab = 1; // 0 = Sala Online, 1 = UDP Directo, 2 = TCP LAN
+        private string _steamCodeInput = "";
+        private bool _steamFriendsOnly = false;
+        private int _connTab = 0; // 0 = Steam, 1 = Sala Online, 2 = UDP Directo, 3 = TCP LAN
         private string _nameInput = "Beatrix";
         private string _chatInput = "";
         private bool _initializedInputs = false;
-        private static readonly string[] ConnTabLabels = new string[] { "Sala Online", "UDP Directo", "TCP LAN" };
+        private static readonly string[] ConnTabLabels = new string[] { "Steam", "Sala Online", "UDP", "TCP LAN" };
 
         private void Update()
         {
@@ -47,11 +49,15 @@ namespace SlimeRancherMP.UI
                 _cloudUrlInput = Plugin.Instance.CloudSyncUrl.Value;
                 if (string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase))
                 {
-                    _connTab = 2;
+                    _connTab = 3;
+                }
+                else if (string.Equals(Plugin.Instance.TransportMode.Value, "UDP", StringComparison.OrdinalIgnoreCase))
+                {
+                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 1 : 2;
                 }
                 else
                 {
-                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 0 : 1;
+                    _connTab = SteamTransport.IsSteamAvailable() ? 0 : 2;
                 }
                 _nameInput = Plugin.Instance.EffectivePlayerName;
                 _initializedInputs = true;
@@ -252,6 +258,63 @@ namespace SlimeRancherMP.UI
 
             if (_connTab == 0)
             {
+                // Native Steamworks P2P + Steam Lobby mode (Slime Rancher AppID 433340, zero port forwarding)
+                bool steamReady = SteamTransport.IsSteamAvailable();
+                if (steamReady)
+                {
+                    string steamUser = SteamTransport.GetLocalSteamName();
+                    GUILayout.Label("Steam listo: <b>" + (string.IsNullOrEmpty(steamUser) ? "Conectado" : steamUser) + "</b> (P2P sin abrir puertos)");
+                }
+                else
+                {
+                    GUILayout.Label("<color=#FF8888>Steam no detectado.</color> Inicia el juego desde Steam o usa Sala Online / UDP.");
+                }
+
+                GUI.enabled = steamReady && !net.IsConnectedOrHosting;
+                _steamFriendsOnly = GUILayout.Toggle(_steamFriendsOnly, " Solo amigos de Steam (desmarca para permitir codigo)");
+                GUI.enabled = true;
+
+                if (net.IsSteamSession && !string.IsNullOrEmpty(net.ActiveRoomCode))
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("<b>Codigo Steam:</b>", GUILayout.Width(100));
+                    GUILayout.TextField(net.ActiveRoomCode, 24);
+                    if (GUILayout.Button("Copiar", GUILayout.Width(64)))
+                    {
+                        GUIUtility.systemCopyBuffer = net.ActiveRoomCode;
+                        net.AddSystemChat("Codigo Steam copiado al portapapeles.");
+                    }
+                    GUILayout.EndHorizontal();
+
+                    if (net.CanOpenSteamInviteOverlay)
+                    {
+                        if (GUILayout.Button("Invitar Amigos de Steam (Shift+Tab)", GUILayout.Height(24)))
+                        {
+                            net.OpenSteamInviteOverlay();
+                        }
+                    }
+                }
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Codigo:", GUILayout.Width(52));
+                _steamCodeInput = GUILayout.TextField(_steamCodeInput, 24, GUILayout.Width(130)).ToUpperInvariant();
+                GUI.enabled = steamReady && !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear en Steam", GUILayout.Height(26)))
+                {
+                    SaveSteamDefault();
+                    net.StartSteamHost(_steamFriendsOnly);
+                }
+                if (GUILayout.Button("Unirse", GUILayout.Height(26)))
+                {
+                    SaveSteamDefault();
+                    net.ConnectSteamLobbyCode(_steamCodeInput);
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+                GUILayout.Label("<i>Tip: tus amigos tambien pueden hacer clic derecho en Steam -> Unirse a partida.</i>");
+            }
+            else if (_connTab == 1)
+            {
                 // Online Room Code mode (LiteNetLib + NAT Punchthrough + Relay)
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Relay:", GUILayout.Width(42));
@@ -299,14 +362,14 @@ namespace SlimeRancherMP.UI
                 GUI.enabled = !net.IsConnectedOrHosting;
                 if (GUILayout.Button("Crear Host", GUILayout.Height(26)))
                 {
-                    SaveConnDefaults(port, _connTab == 2);
-                    net.SetPreferredBackend(_connTab == 2 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    SaveConnDefaults(port, _connTab == 3);
+                    net.SetPreferredBackend(_connTab == 3 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
                     net.StartHost(port);
                 }
                 if (GUILayout.Button("Unirse (Cliente)", GUILayout.Height(26)))
                 {
-                    SaveConnDefaults(port, _connTab == 2);
-                    net.SetPreferredBackend(_connTab == 2 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    SaveConnDefaults(port, _connTab == 3);
+                    net.SetPreferredBackend(_connTab == 3 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
                     net.Connect(_ipInput.Trim(), port);
                 }
                 GUI.enabled = true;
@@ -500,6 +563,13 @@ namespace SlimeRancherMP.UI
                 Plugin.Instance.DefaultPort.Value = port;
             }
             Plugin.Instance.TransportMode.Value = tcpMode ? "TCP" : "UDP";
+            Plugin.Instance.Config.Save();
+        }
+
+        private void SaveSteamDefault()
+        {
+            if (Plugin.Instance == null) return;
+            Plugin.Instance.TransportMode.Value = "STEAM";
             Plugin.Instance.Config.Save();
         }
 

@@ -33,7 +33,8 @@ namespace SlimeRancherMP.Net
     public enum TransportBackend
     {
         UdpLiteNetLib = 0,
-        TcpLan = 1
+        TcpLan = 1,
+        SteamP2P = 2
     }
 
     /// <summary>
@@ -46,6 +47,7 @@ namespace SlimeRancherMP.Net
 
         private readonly LiteNetLibTransport _udpTransport = new LiteNetLibTransport();
         private readonly NetworkTransport _tcpTransport = new NetworkTransport();
+        private readonly SteamTransport _steamTransport = new SteamTransport();
         private ITransport _transport;
         private readonly List<TransportEvent> _events = new List<TransportEvent>();
         private readonly Dictionary<int, RemotePlayerInfo> _players = new Dictionary<int, RemotePlayerInfo>();
@@ -54,8 +56,26 @@ namespace SlimeRancherMP.Net
         public NetworkRole Role { get { return _transport != null ? _transport.Role : NetworkRole.Offline; } }
         public bool IsConnectedOrHosting { get { return _transport != null && _transport.Role != NetworkRole.Offline; } }
         public TransportBackend ActiveBackend { get; private set; }
-        public string ActiveRoomCode { get { return _transport == _udpTransport ? _udpTransport.RoomCode : ""; } }
-        public string TransportSummary { get { return _transport == _udpTransport ? _udpTransport.ConnectionSummary : "TCP LAN"; } }
+        public bool IsSteamSession { get { return _transport == _steamTransport && IsConnectedOrHosting; } }
+        public bool CanOpenSteamInviteOverlay { get { return _transport == _steamTransport && IsConnectedOrHosting && _steamTransport.CurrentLobbyRawId != 0UL; } }
+        public string ActiveRoomCode
+        {
+            get
+            {
+                if (_transport == _steamTransport) return _steamTransport.LobbyCode ?? "";
+                if (_transport == _udpTransport) return _udpTransport.RoomCode ?? "";
+                return "";
+            }
+        }
+        public string TransportSummary
+        {
+            get
+            {
+                if (_transport == _steamTransport) return _steamTransport.ConnectionSummary;
+                if (_transport == _udpTransport) return _udpTransport.ConnectionSummary;
+                return "TCP LAN";
+            }
+        }
         public int LocalPlayerId { get; private set; }
         public string StatusMessage { get; private set; }
         public int CurrentPingMs { get; private set; }
@@ -67,6 +87,8 @@ namespace SlimeRancherMP.Net
         private string _lastHostIp;
         private int _lastHostPort;
         private bool _lastWasOnlineRoom;
+        private bool _lastWasSteamLobby;
+        private ulong _lastSteamLobbyId;
         private string _lastRelayHost;
         private int _lastRelayPort;
         private string _lastRoomCode;
@@ -88,10 +110,22 @@ namespace SlimeRancherMP.Net
                 return;
             }
             Instance = this;
-            ActiveBackend = (Plugin.Instance != null && string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase))
-                ? TransportBackend.TcpLan
-                : TransportBackend.UdpLiteNetLib;
-            _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
+            string modeCfg = Plugin.Instance != null ? Plugin.Instance.TransportMode.Value : "STEAM";
+            if (string.Equals(modeCfg, "TCP", StringComparison.OrdinalIgnoreCase))
+            {
+                ActiveBackend = TransportBackend.TcpLan;
+                _transport = _tcpTransport;
+            }
+            else if (string.Equals(modeCfg, "UDP", StringComparison.OrdinalIgnoreCase))
+            {
+                ActiveBackend = TransportBackend.UdpLiteNetLib;
+                _transport = _udpTransport;
+            }
+            else
+            {
+                ActiveBackend = TransportBackend.SteamP2P;
+                _transport = _steamTransport;
+            }
             StatusMessage = "Desconectado";
         }
 
@@ -99,7 +133,14 @@ namespace SlimeRancherMP.Net
         {
             if (IsConnectedOrHosting) return;
             ActiveBackend = backend;
-            _transport = backend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
+            if (backend == TransportBackend.TcpLan) _transport = _tcpTransport;
+            else if (backend == TransportBackend.SteamP2P) _transport = _steamTransport;
+            else _transport = _udpTransport;
+        }
+
+        public bool OpenSteamInviteOverlay()
+        {
+            return _steamTransport.OpenInviteOverlay();
         }
 
         private WorldMetadata PrepareHostSessionMetadata()
@@ -133,7 +174,13 @@ namespace SlimeRancherMP.Net
         public bool StartHost(int port)
         {
             Shutdown();
+            if (ActiveBackend == TransportBackend.SteamP2P)
+            {
+                ActiveBackend = TransportBackend.UdpLiteNetLib;
+            }
             _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
+            _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
             string err;
             if (!_transport.StartHost(port, out err))
             {
@@ -159,6 +206,7 @@ namespace SlimeRancherMP.Net
             ActiveBackend = TransportBackend.UdpLiteNetLib;
             _transport = _udpTransport;
             _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
 
             string err;
             if (!_udpTransport.StartOnlineHost(relayHost, relayPort, out err))
@@ -178,13 +226,79 @@ namespace SlimeRancherMP.Net
             return true;
         }
 
+        public bool StartSteamHost(bool friendsOnly)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.SteamP2P;
+            _transport = _steamTransport;
+            _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
+
+            string err;
+            if (!_steamTransport.StartSteamHost(friendsOnly, 8, out err))
+            {
+                StatusMessage = "Error creando sala Steam: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            LocalPlayerId = 1;
+            _handshakeDone = true;
+            CurrentPingMs = 0;
+
+            WorldMetadata meta = PrepareHostSessionMetadata();
+            StatusMessage = "Creando sala Steam (" + meta.ShortWorldId + ")...";
+            AddSystemChat("Creando sala P2P en Steam (" + (friendsOnly ? "Solo Amigos" : "Amigos + Codigo") + ")...");
+            return true;
+        }
+
+        public bool ConnectSteamLobbyCode(string code)
+        {
+            ulong lobbyId;
+            if (!SteamTransport.TryParseLobbyCode(code, out lobbyId))
+            {
+                StatusMessage = "Codigo de sala Steam invalido.";
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+            return ConnectSteamLobby(lobbyId);
+        }
+
+        public bool ConnectSteamLobby(ulong lobbyId)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.SteamP2P;
+            _transport = _steamTransport;
+            _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = true;
+            _lastSteamLobbyId = lobbyId;
+
+            string code = SteamTransport.EncodeLobbyCode(lobbyId);
+            string err;
+            StatusMessage = "Entrando a sala Steam " + code + "...";
+            if (!_steamTransport.ConnectSteamLobby(lobbyId, out err))
+            {
+                StatusMessage = "No se pudo unir a sala Steam: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            _handshakeDone = false;
+            return true;
+        }
+
         public bool Connect(string ip, int port)
         {
             Shutdown();
+            if (ActiveBackend == TransportBackend.SteamP2P)
+            {
+                ActiveBackend = TransportBackend.UdpLiteNetLib;
+            }
             _transport = ActiveBackend == TransportBackend.TcpLan ? (ITransport)_tcpTransport : (ITransport)_udpTransport;
             _lastHostIp = ip;
             _lastHostPort = port;
             _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
 
             string err;
             StatusMessage = "Conectando (" + (ActiveBackend == TransportBackend.TcpLan ? "TCP" : "UDP") + ") a " + ip + ":" + port + "...";
@@ -209,6 +323,7 @@ namespace SlimeRancherMP.Net
             ActiveBackend = TransportBackend.UdpLiteNetLib;
             _transport = _udpTransport;
             _lastWasOnlineRoom = true;
+            _lastWasSteamLobby = false;
             _lastRelayHost = relayHost;
             _lastRelayPort = relayPort;
             _lastRoomCode = (roomCode ?? "").Trim().ToUpperInvariant();
@@ -228,6 +343,10 @@ namespace SlimeRancherMP.Net
 
         public bool Reconnect()
         {
+            if (_lastWasSteamLobby && _lastSteamLobbyId != 0UL)
+            {
+                return ConnectSteamLobby(_lastSteamLobbyId);
+            }
             if (_lastWasOnlineRoom && !string.IsNullOrEmpty(_lastRoomCode))
             {
                 return ConnectOnlineRoom(_lastRelayHost, _lastRelayPort, _lastRoomCode);
@@ -356,6 +475,20 @@ namespace SlimeRancherMP.Net
 
         private void Update()
         {
+            _steamTransport.EnsureGlobalCallbacks();
+            if (SteamTransport.IsSteamAvailable()
+                && GameContext.Instance != null
+                && GameContext.Instance.AutoSaveDirector != null
+                && !WorldSyncController.IsLoadingWorld())
+            {
+                ulong pendingLobbyId;
+                if (_steamTransport.TryDequeuePendingJoinLobby(out pendingLobbyId))
+                {
+                    AddSystemChat("Aceptando invitacion de Steam...");
+                    ConnectSteamLobby(pendingLobbyId);
+                }
+            }
+
             if (!IsConnectedOrHosting) return;
 
             if (_awaitingHostMigration && Time.realtimeSinceStartup >= _migrationDeadline)
@@ -447,6 +580,11 @@ namespace SlimeRancherMP.Net
                         StatusMessage = "Host Online | Sala: " + ActiveRoomCode;
                         AddSystemChat(ev.Message);
                     }
+                    else if (Role == NetworkRole.Host && ev.Message != null && ev.Message.StartsWith("Sala Steam creada"))
+                    {
+                        StatusMessage = "Host Steam | Codigo: " + ActiveRoomCode;
+                        AddSystemChat(ev.Message);
+                    }
                     else
                     {
                         AddSystemChat("Red: " + ev.Message);
@@ -485,7 +623,11 @@ namespace SlimeRancherMP.Net
 
                 bool promotedTransport = false;
                 string err = null;
-                if (_lastWasOnlineRoom && _transport == _udpTransport && !string.IsNullOrEmpty(_lastRoomCode))
+                if (_lastWasSteamLobby && _transport == _steamTransport)
+                {
+                    promotedTransport = _steamTransport.PromoteClientToSteamHost(out err);
+                }
+                else if (_lastWasOnlineRoom && _transport == _udpTransport && !string.IsNullOrEmpty(_lastRoomCode))
                 {
                     promotedTransport = _udpTransport.PromoteClientToOnlineHost(_lastRoomCode, out err);
                 }
@@ -512,9 +654,18 @@ namespace SlimeRancherMP.Net
                 CurrentPingMs = 0;
 
                 string shortWorld = SessionIdentity.CurrentWorld != null ? SessionIdentity.CurrentWorld.ShortWorldId : "--------";
-                StatusMessage = _lastWasOnlineRoom
-                    ? ("Host Online (Migrado) | Sala: " + _lastRoomCode)
-                    : ("Host (Migrado " + shortWorld + ")");
+                if (_lastWasSteamLobby)
+                {
+                    StatusMessage = "Host Steam (Migrado) | Codigo: " + ActiveRoomCode;
+                }
+                else if (_lastWasOnlineRoom)
+                {
+                    StatusMessage = "Host Online (Migrado) | Sala: " + _lastRoomCode;
+                }
+                else
+                {
+                    StatusMessage = "Host (Migrado " + shortWorld + ")";
+                }
                 AddSystemChat("Migracion de Host en caliente completada: ahora eres la Autoridad del mundo!");
                 Plugin.Log.LogInfo("[SRMP] Cliente promovido a Host en caliente sin recargar escena.");
 
@@ -532,7 +683,19 @@ namespace SlimeRancherMP.Net
                 return true;
             }
 
-            // Another peer is the elected candidate; if in Online Room mode, stay in-world and wait for Relay handover
+            // Another peer is the elected candidate; stay in-world and wait for Steam Lobby or Relay handover
+            if (_lastWasSteamLobby && _transport == _steamTransport && _steamTransport.IsRunning)
+            {
+                SessionAuthority.UnregisterMemberByUuid(oldAuthorityUuid);
+                _steamTransport.BeginWaitingForMigratedHost();
+                _awaitingHostMigration = true;
+                _isHotMigrationReconnect = true;
+                _handshakeDone = false;
+                _migrationDeadline = Time.realtimeSinceStartup + 12.0f;
+                StatusMessage = "Migrando Host Steam a " + nextCandidate.Name + "...";
+                AddSystemChat("Host desconectado. Esperando migracion en caliente en Steam hacia " + nextCandidate.Name + "...");
+                return true;
+            }
             if (_lastWasOnlineRoom && _transport == _udpTransport && _udpTransport.IsRunning)
             {
                 SessionAuthority.UnregisterMemberByUuid(oldAuthorityUuid);
