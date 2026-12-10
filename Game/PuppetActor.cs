@@ -54,6 +54,8 @@ namespace SlimeRancherMP.Game
 
         private Vector3 _targetPos;
         private Quaternion _targetRot;
+        private Vector3 _estVel;
+        private float _lastTargetTime;
         private Vector3 _baseScale = Vector3.one;
         private bool _hasSnapshot;
         private float _nextOwnerSendTime;
@@ -91,12 +93,28 @@ namespace SlimeRancherMP.Game
 
         public void SetTarget(Vector3 pos, Quaternion rot)
         {
+            float now = Time.realtimeSinceStartup;
+            if (_hasSnapshot)
+            {
+                float dtSnap = now - _lastTargetTime;
+                Vector3 delta = pos - _targetPos;
+                if (dtSnap >= 0.015f && dtSnap <= 0.25f && delta.sqrMagnitude < 64f)
+                {
+                    _estVel = Vector3.ClampMagnitude(delta / dtSnap, 25f);
+                }
+                else
+                {
+                    _estVel = Vector3.zero;
+                }
+            }
+            _lastTargetTime = now;
             _targetPos = pos;
             _targetRot = rot;
             if (!_hasSnapshot || !gameObject.activeInHierarchy || !enabled)
             {
                 transform.position = pos;
                 transform.rotation = rot;
+                _estVel = Vector3.zero;
                 _hasSnapshot = true;
             }
         }
@@ -372,7 +390,7 @@ namespace SlimeRancherMP.Game
                 _lastOwnedTime = now;
                 if (now >= _nextOwnerSendTime && WorldSyncController.Instance != null)
                 {
-                    _nextOwnerSendTime = now + 0.05f; // 20 Hz while vacuuming
+                    _nextOwnerSendTime = now + 0.033f; // 30 Hz while vacuuming
                     WorldSyncController.Instance.SendOwnedActorUpdate(HostActorId, transform.position, transform.rotation);
                 }
                 return;
@@ -391,7 +409,12 @@ namespace SlimeRancherMP.Game
                 _rb.angularVelocity = Vector3.zero;
             }
 
-            float t = Mathf.Clamp01(dt * 18f);
+            float t = 1f - Mathf.Exp(-20f * dt);
+            Vector3 goalPos = _targetPos;
+            if (_estVel.sqrMagnitude > 0.01f)
+            {
+                goalPos += _estVel * Mathf.Clamp(now - _lastTargetTime, 0f, 0.06f);
+            }
 
             if ((transform.position - _targetPos).sqrMagnitude > 144f)
             {
@@ -399,7 +422,7 @@ namespace SlimeRancherMP.Game
             }
             else
             {
-                transform.position = Vector3.Lerp(transform.position, _targetPos, t);
+                transform.position = Vector3.Lerp(transform.position, goalPos, t);
             }
 
             transform.rotation = Quaternion.Slerp(transform.rotation, _targetRot, t);

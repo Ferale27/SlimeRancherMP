@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$version = "0.4.1"
+$version = "0.4.2"
 
 # 1. Build mod (embeds LiteNetLib.dll inside SlimeRancherMP.dll)
 Write-Output "Compilando SlimeRancherMP v$version..."
@@ -28,9 +28,9 @@ if (Test-Path $eosNative) {
 $installerBat = @'
 @echo off
 chcp 65001 >nul
-title Instalador de SlimeRancherMP v0.4.1
+title Instalador de SlimeRancherMP v0.4.2
 echo ====================================================
-echo      Instalador rapido de SlimeRancherMP v0.4.1
+echo      Instalador rapido de SlimeRancherMP v0.4.2
 echo ====================================================
 echo.
 
@@ -100,7 +100,7 @@ pause
 # 5. Write simple player installation guide (LEEME_INSTALACION.txt)
 $readmeTxt = @'
 ========================================================
-  SlimeRancherMP v0.4.1 - Guia rapida de instalacion
+  SlimeRancherMP v0.4.2 - Guia rapida de instalacion
 ========================================================
 
 PASO 1: Instalar BepInEx 5 (solo la primera vez)
@@ -156,7 +156,7 @@ $releaseNotes = @'
    - Descarga **`BepInEx_win_x64_5.4.23.2.zip`** desde [BepInEx Releases](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.2).
    - Descomprímelo dentro de la carpeta del juego (donde está `SlimeRancher.exe`).
 2. **Instala `SlimeRancherMP`**:
-   - Descarga **`SlimeRancherMP-v0.4.1.zip`** de los archivos adjuntos de esta release y descomprímelo.
+   - Descarga **`SlimeRancherMP-v0.4.2.zip`** de los archivos adjuntos de esta release y descomprímelo.
    - Ejecuta **`Instalar-SlimeRancherMP.bat`** (detecta automáticamente Steam/Epic y copia el mod) — o arrastra la carpeta `BepInEx` a la carpeta de Slime Rancher.
 3. **Abre Slime Rancher y pulsa `F10`** para conectar.
 
@@ -173,19 +173,15 @@ $releaseNotes = @'
 
 ---
 
-## Novedades principales de `v0.4.1` (Base SR1 + Optimizaciones Vanilla)
+## Novedades principales de `v0.4.2` (Fluidez de sincronización, emociones y destellos Mosaic)
 
-- **Des-singleplayerización del motor de Slime Rancher** *(cero cambios en single-player)*:
-  - `CellDirector.GetDespawnWeight` calcula el despawn respecto al jugador más cercano (evita despawnear slimes delante de un Cliente que explora lejos).
-  - Los avatares remotos disparan `SpawnerTrigger`, huida de **Gold / Lucky Slimes** (`GoldSlimeFlee`, `PhysicsUtil.IsPlayerMainCollider`) y son objetivos válidos de **Tarrs y Slimes Feral** (`GotoPlayer`, `FeralSlimeButtstomp`, `GlareAtPlayer`).
-  - Compras de juguetes en **Toy Shop** desde Cliente enrutadas al Host, bloqueo de simulación divergente de **Drones** en Cliente, y protección del reloj global ante **knockouts** individuales de Clientes.
-- **Optimizaciones del motor vanilla de Slime Rancher 1 (100 % fieles a vanilla, toggle `Performance.EnableVanillaOptimizations`)**:
-  - 5 transpilers IL: elimina asignaciones de delegados en `SlimeSubbehaviourPlexer`, doble lookup y *boxing* de `KeyCollection` en `FindConsumable`, `Enumerable.Count` en `CellDirector.Update` y *boxing* cada frame en `AchievementsDirector.LateUpdate`.
-  - Pooling de `Region.proxyObj` con `SetActive` (evita destruir/recrear proxies al cambiar de región y elimina huecos en el horizonte del Host), `ToyProximityTrigger` sin LINQ y `UnderwaterFog` sin `GetComponent`/`Camera.main` por frame.
-  - Rutas calientes SRMP: huella de cambios en `PlayerProfileModule` (corta escrituras a disco cada 5 s en reposo), caché de `SlimeFaceAnimator`/`PuppetActor`/`RegionMember` + `DynamicMethod` sin *boxing* a 15 Hz y `SceneRegistry` sin asignaciones (`SceneKey`).
-- **Hardening crítico de Gameplay, Red, Migración, Nube y `RelayServer`**:
-  - Fin del re-bloqueo UDP y doble release al lanzar objetos con Vacpack; fallbacks `includeInactive=true` + `GameModel` para parcelas, puertas, cápsulas, oasis y Gordos en regiones inactivas; sin duplicados en `TreasurePod` ni `ResetPrices` a mitad de día; `scale` y `isGlitch` en puppets; supresión de `Terrain` en regiones remotas del Host.
-  - Migración de Host sin autodestrucción por doble evento, flush previo a cerrar sockets, drenado fiable de desconexión TCP LAN, preservación del sidecar local al descargar de la Nube/hostear réplicas, `RelayServer` endurecido, teardown limpio en `F6`, eliminación de fuga de `Material` en `RemotePlayerAvatar` y `MultiplayerUI` seguro en `OnGUI`.
+- **Fluidez de movimiento del personaje y Vacpack**:
+  - `TickRateHz` por defecto subido de `20` a `30 Hz` con acumulador sin deriva temporal, y envío inmediato al activar/soltar succión, disparo o sujeción de la Vacpack (`WorldSyncController`).
+  - `RemotePlayerAvatar` con interpolación independiente del framerate (`1 - Exp(-k * dt)`), predicción suave asistida por velocidad (`_syncedVel`) y suavizado de inclinación vertical (`_smoothPitch`) para cabeza, brazo y cañón.
+  - Suavizado por frame en el Host para actores aspirados por Clientes (`ActorSyncModule.TickHostOwnedActors`), envío a `30 Hz` mientras el Cliente aspira (`PuppetActor`), y estimación de velocidad + interpolación independiente del framerate en `PuppetActor`.
+- **Emociones de Slimes y destellos Mosaic (`GlintSyncModule`)**:
+  - Preservación de emociones de slimes (`hunger`, `agitation`, `fear`) al vacaspirar/expulsar desde Cliente.
+  - Sincronización de destellos de Mosaic Slimes (`GlintSyncModule`) con streaming a `15 Hz` e interpolación en Cliente para destellos empujados.
 '@
 [System.IO.File]::WriteAllText("$releaseDir\RELEASE_NOTES_v$version.md", $releaseNotes, (New-Object System.Text.UTF8Encoding($false)))
 

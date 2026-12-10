@@ -151,6 +151,9 @@ namespace SlimeRancherMP.Game.Sync
             public bool HadGravity;
             public bool BehaviorBlocked;
             public SlimeSubbehaviourPlexer BlockedPlexer;
+            public bool HasTarget;
+            public Vector3 TargetPos;
+            public Quaternion TargetRot;
         }
 
         private readonly Dictionary<long, GameObject> _remoteActorsByHostId = new Dictionary<long, GameObject>();
@@ -314,6 +317,7 @@ namespace SlimeRancherMP.Game.Sync
             if (SessionAuthority.IsLocalAuthority)
             {
                 ExpireStaleOwners(now);
+                TickHostOwnedActors(Time.deltaTime);
 
                 if (Plugin.Instance != null && Plugin.Instance.SyncActors.Value && now >= _nextActorBatchTime)
                 {
@@ -2079,13 +2083,40 @@ namespace SlimeRancherMP.Game.Sync
             }
 
             rec.LastHeartbeat = now;
+            rec.TargetPos = pos;
+            rec.TargetRot = rot;
             GameObject go = FindHostActorById(hostActorId);
             if (go != null)
             {
                 DetachHostTreeJoint(go);
                 ApplyHostOwnershipLocks(go, rec);
-                go.transform.position = pos;
-                go.transform.rotation = rot;
+                if (!rec.HasTarget || (go.transform.position - pos).sqrMagnitude > 144f)
+                {
+                    go.transform.position = pos;
+                    go.transform.rotation = rot;
+                    rec.HasTarget = true;
+                }
+                Rigidbody rb = go.GetComponent<Rigidbody>();
+                if (rb != null && !rb.isKinematic)
+                {
+                    rb.velocity = Vector3.zero;
+                    rb.angularVelocity = Vector3.zero;
+                }
+            }
+        }
+
+        private void TickHostOwnedActors(float dt)
+        {
+            if (_actorOwners.Count == 0 || dt <= 0.00001f) return;
+            float t = 1f - Mathf.Exp(-22f * dt);
+            foreach (KeyValuePair<long, OwnerRecord> kv in _actorOwners)
+            {
+                OwnerRecord rec = kv.Value;
+                if (rec == null || !rec.HasTarget) continue;
+                GameObject go = FindHostActorById(kv.Key);
+                if (go == null) continue;
+                go.transform.position = Vector3.Lerp(go.transform.position, rec.TargetPos, t);
+                go.transform.rotation = Quaternion.Slerp(go.transform.rotation, rec.TargetRot, t);
                 Rigidbody rb = go.GetComponent<Rigidbody>();
                 if (rb != null && !rb.isKinematic)
                 {

@@ -28,6 +28,7 @@ namespace SlimeRancherMP.Game
         private float _lastSnapshotTime;
         private float _targetYaw;
         private float _targetPitch;
+        private float _smoothPitch;
         private byte _animFlags = FlagGrounded;
         private Vector3 _syncedVel;
         private bool _hasSnapshot;
@@ -796,6 +797,7 @@ namespace SlimeRancherMP.Game
                 transform.position = pos;
                 transform.rotation = Quaternion.Euler(0f, yaw, 0f);
                 _prevYaw = yaw;
+                _smoothPitch = pitch;
                 _hasSnapshot = true;
             }
         }
@@ -817,7 +819,16 @@ namespace SlimeRancherMP.Game
             float dt = Time.deltaTime;
             if (dt <= 0.00001f) return;
 
-            float lerpFactor = Mathf.Clamp01(dt * 16f);
+            bool hasExtended = (_animFlags & FlagHasExtendedState) != 0;
+            float timeSinceSnap = now - _lastSnapshotTime;
+            Vector3 desiredPos = _targetPos;
+            if (hasExtended && timeSinceSnap < 0.16f && _syncedVel.sqrMagnitude > 0.01f)
+            {
+                desiredPos += Vector3.ClampMagnitude(_syncedVel, 22f) * (Mathf.Clamp(timeSinceSnap, 0f, 0.10f) * 0.6f);
+            }
+
+            float posBlend = 1f - Mathf.Exp(-18f * dt);
+            float rotBlend = 1f - Mathf.Exp(-20f * dt);
             Vector3 prevPos = transform.position;
 
             if (Vector3.Distance(prevPos, _targetPos) > 15f)
@@ -827,11 +838,12 @@ namespace SlimeRancherMP.Game
             }
             else
             {
-                transform.position = Vector3.Lerp(prevPos, _targetPos, lerpFactor);
+                transform.position = Vector3.Lerp(prevPos, desiredPos, posBlend);
             }
 
             Quaternion targetRot = Quaternion.Euler(0f, _targetYaw, 0f);
-            transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, lerpFactor);
+            transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, rotBlend);
+            _smoothPitch = Mathf.LerpAngle(_smoothPitch, _targetPitch, 1f - Mathf.Exp(-22f * dt));
 
             float currentYaw = transform.eulerAngles.y;
             float deltaYaw = Mathf.DeltaAngle(_prevYaw, currentYaw) / dt;
@@ -839,7 +851,6 @@ namespace SlimeRancherMP.Game
             _smoothTurnRate = Mathf.Lerp(_smoothTurnRate, Mathf.Clamp(deltaYaw, -260f, 260f), Mathf.Clamp01(dt * 9f));
 
             // Use authoritative synced velocity when present; fallback to packet/transform delta
-            bool hasExtended = (_animFlags & FlagHasExtendedState) != 0;
             Vector3 rawRenderVel = (transform.position - prevPos) / dt;
             Vector3 desiredVel = hasExtended ? Vector3.Lerp(_packetVel, _syncedVel, 0.72f) : Vector3.Lerp(rawRenderVel, _packetVel, 0.55f);
             if ((now - _lastSnapshotTime) > 0.35f)
@@ -1077,7 +1088,7 @@ namespace SlimeRancherMP.Game
             }
 
             // 3. Neck & Head follow vertical look pitch cleanly
-            float clampedPitch = Mathf.Clamp(_targetPitch, -55f, 55f);
+            float clampedPitch = Mathf.Clamp(_smoothPitch, -55f, 55f);
             if (_neck != null)
             {
                 RotateBoneWorld(_neck, rightAxis, clampedPitch * 0.42f);

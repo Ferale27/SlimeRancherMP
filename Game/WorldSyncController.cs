@@ -386,10 +386,17 @@ namespace SlimeRancherMP.Game
                 net.EnsureAllAvatars();
             }
 
-            float tickInterval = 1f / Mathf.Clamp(Plugin.Instance != null ? Plugin.Instance.TickRateHz.Value : 20, 5, 60);
-            if (now >= _nextPlayerSendTime)
+            float tickInterval = 1f / Mathf.Clamp(Plugin.Instance != null ? Plugin.Instance.TickRateHz.Value : 30, 5, 60);
+            if (ShouldSendImmediateVacUpdate() || now >= _nextPlayerSendTime)
             {
-                _nextPlayerSendTime = now + tickInterval;
+                if (_nextPlayerSendTime <= 0f || (now - _nextPlayerSendTime) > tickInterval * 2f)
+                {
+                    _nextPlayerSendTime = now + tickInterval;
+                }
+                else if (now >= _nextPlayerSendTime)
+                {
+                    _nextPlayerSendTime += tickInterval;
+                }
                 SendLocalPlayerTransform(net);
             }
 
@@ -414,6 +421,19 @@ namespace SlimeRancherMP.Game
             }
         }
 
+        private byte _lastSentVacFlags;
+
+        private bool ShouldSendImmediateVacUpdate()
+        {
+            CachePlayerComponents();
+            if (_cachedPlayerObj == null) return false;
+            byte vacFlags = 0;
+            if (_cachedVac != null && _cachedVac.InVacMode()) vacFlags |= RemotePlayerAvatar.FlagVacSuck;
+            if ((Time.realtimeSinceStartup - _lastLocalShootTime) <= 0.18f) vacFlags |= RemotePlayerAvatar.FlagVacShoot;
+            if (_cachedVac != null && _cachedVac.IsHolding()) vacFlags |= RemotePlayerAvatar.FlagVacHolding;
+            return vacFlags != _lastSentVacFlags;
+        }
+
         private void SendLocalPlayerTransform(NetworkManager net)
         {
             CachePlayerComponents();
@@ -431,6 +451,7 @@ namespace SlimeRancherMP.Game
             if (vacActive) animFlags |= RemotePlayerAvatar.FlagVacSuck;
             if ((Time.realtimeSinceStartup - _lastLocalShootTime) <= 0.18f) animFlags |= RemotePlayerAvatar.FlagVacShoot;
             if (_cachedVac != null && _cachedVac.IsHolding()) animFlags |= RemotePlayerAvatar.FlagVacHolding;
+            _lastSentVacFlags = (byte)(animFlags & (RemotePlayerAvatar.FlagVacSuck | RemotePlayerAvatar.FlagVacShoot | RemotePlayerAvatar.FlagVacHolding));
             if (_cachedController == null || _cachedController.Grounded) animFlags |= RemotePlayerAvatar.FlagGrounded;
             if (_cachedEvents != null)
             {
@@ -618,6 +639,7 @@ namespace SlimeRancherMP.Game
         public void NotifyLocalVacExpelled()
         {
             _lastLocalShootTime = Time.realtimeSinceStartup;
+            _nextPlayerSendTime = 0f;
             _profiles.SendLocalProfileToAuthority();
         }
 

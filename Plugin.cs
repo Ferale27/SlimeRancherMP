@@ -19,7 +19,7 @@ namespace SlimeRancherMP
     {
         public const string PluginGuid = "com.ferale.slimeranchermp";
         public const string PluginName = "SlimeRancherMP";
-        public const string PluginVersion = "0.4.1";
+        public const string PluginVersion = "0.4.2";
 
         private static bool _resolverRegistered;
         private static Assembly _liteNetLibAsm;
@@ -190,7 +190,7 @@ namespace SlimeRancherMP
             RelayPort = Config.Bind("Network", "RelayPort", 27016, "Puerto UDP del servidor de salas online.");
             CloudSyncUrl = Config.Bind("Cloud", "CloudSyncUrl", "http://127.0.0.1:27017", "URL base opcional del servidor de sincronizacion en la nube (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}).");
             CloudSyncDefaultEnabled = Config.Bind("Cloud", "CloudSyncDefaultEnabled", false, "Activar sincronizacion en la nube por defecto al crear un mundo nuevo.");
-            TickRateHz = Config.Bind("Network", "TickRateHz", 20, new ConfigDescription("Frecuencia de envio de posicion del jugador (5-60 Hz).", new AcceptableValueRange<int>(5, 60)));
+            TickRateHz = Config.Bind("Network", "TickRateHz", 30, new ConfigDescription("Frecuencia de envio de posicion del jugador (5-60 Hz).", new AcceptableValueRange<int>(5, 60)));
 
             SyncTime = Config.Bind("Sync", "SyncTime", true, "Sincronizar la hora del mundo desde el host.");
             SharedMoney = Config.Bind("Sync", "SharedMoney", true, "Compartir Newbucks entre los jugadores.");
