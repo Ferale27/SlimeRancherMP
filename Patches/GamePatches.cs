@@ -18,6 +18,10 @@ namespace SlimeRancherMP.Patches
         public static int ApplyAll(Harmony harmony)
         {
             harmony.PatchAll(typeof(GamePatches).Assembly);
+            if (Plugin.Instance == null || Plugin.Instance.EnableVanillaOptimizations == null || Plugin.Instance.EnableVanillaOptimizations.Value)
+            {
+                EngineOptimizationPatches.Apply(harmony);
+            }
             int count = 0;
             foreach (System.Reflection.MethodBase mb in harmony.GetPatchedMethods())
             {

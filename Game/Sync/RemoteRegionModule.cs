@@ -391,11 +391,9 @@ namespace SlimeRancherMP.Game.Sync
                 }
 
                 string rpInst = SessionIdentity.NormalizeInstanceId(rp.InstanceId);
-                RegionRegistry.RegionSetId rpSet = (RegionRegistry.RegionSetId)rp.RegionSetId;
-                if (!Enum.IsDefined(typeof(RegionRegistry.RegionSetId), rpSet) || rpSet == RegionRegistry.RegionSetId.UNSET)
-                {
-                    rpSet = RegionRegistry.RegionSetId.HOME;
-                }
+                RegionRegistry.RegionSetId rpSet = (rp.RegionSetId >= 0 && rp.RegionSetId <= 6)
+                    ? (RegionRegistry.RegionSetId)rp.RegionSetId
+                    : RegionRegistry.RegionSetId.HOME;
 
                 if (rpInst != localInst || rpSet != localSet)
                 {

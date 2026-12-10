@@ -151,6 +151,11 @@ namespace SlimeRancherMP.Game.Sync
         private readonly List<PuppetActor> _clientPuppets = new List<PuppetActor>(256);
 
         private readonly Dictionary<long, GameObject> _hostActorsById = new Dictionary<long, GameObject>();
+        private readonly Dictionary<long, SlimeFaceAnimator> _hostFaceAnimators = new Dictionary<long, SlimeFaceAnimator>();
+        private readonly Dictionary<long, PuppetActor> _remotePuppetsByHostId = new Dictionary<long, PuppetActor>();
+        private readonly Dictionary<long, RegionMember> _remoteRegionMembersByHostId = new Dictionary<long, RegionMember>();
+        private static readonly Func<RegionMember, bool> RegionMemberHibernatingGet =
+            Patches.EngineOptimizationPatches.CreateFieldGetter<RegionMember, bool>("hibernating");
         private readonly Dictionary<long, SentState> _lastSentActorStates = new Dictionary<long, SentState>();
         private readonly Dictionary<long, OwnerRecord> _actorOwners = new Dictionary<long, OwnerRecord>();
         private readonly Dictionary<long, float> _recentlyReleasedOwners = new Dictionary<long, float>();
@@ -202,6 +207,9 @@ namespace SlimeRancherMP.Game.Sync
             _pendingDestroyIds.Clear();
             _deferredRemoteDestroys.Clear();
             _hostActorsById.Clear();
+            _hostFaceAnimators.Clear();
+            _remotePuppetsByHostId.Clear();
+            _remoteRegionMembersByHostId.Clear();
             _lastSentActorStates.Clear();
             _actorOwners.Clear();
             _recentlyReleasedOwners.Clear();
@@ -229,6 +237,8 @@ namespace SlimeRancherMP.Game.Sync
             }
             _clientPuppets.Clear();
             _remoteActorsByHostId.Clear();
+            _remotePuppetsByHostId.Clear();
+            _remoteRegionMembersByHostId.Clear();
             _instanceIdToHostId.Clear();
         }
 
@@ -262,6 +272,8 @@ namespace SlimeRancherMP.Game.Sync
 
             _clientPuppets.Clear();
             _remoteActorsByHostId.Clear();
+            _remotePuppetsByHostId.Clear();
+            _remoteRegionMembersByHostId.Clear();
             _instanceIdToHostId.Clear();
             _pendingDestroyIds.Clear();
             _deferredRemoteDestroys.Clear();
@@ -336,17 +348,17 @@ namespace SlimeRancherMP.Game.Sync
             return false;
         }
 
-        private void SyncClientPuppetRegionWake(GameObject go, RegionRegistry.RegionSetId regSet, Vector3 pos, Quaternion rot)
+        private void SyncClientPuppetRegionWake(long hostActorId, GameObject go, RegionRegistry.RegionSetId regSet, Vector3 pos, Quaternion rot)
         {
             if (go == null) return;
             bool inactive = !go.activeInHierarchy;
-            RegionMember rm = go.GetComponent<RegionMember>();
-            bool hibernating = false;
-            if (rm != null && RegionMemberHibernatingField != null)
+            RegionMember rm;
+            if (!_remoteRegionMembersByHostId.TryGetValue(hostActorId, out rm))
             {
-                object val = RegionMemberHibernatingField.GetValue(rm);
-                hibernating = (val is bool) && (bool)val;
+                rm = go.GetComponent<RegionMember>();
+                _remoteRegionMembersByHostId[hostActorId] = rm;
             }
+            bool hibernating = (rm != null && RegionMemberHibernatingGet != null) && RegionMemberHibernatingGet(rm);
             if (!inactive && !hibernating) return;
 
             RegionRegistry reg = SceneContext.Instance != null ? SceneContext.Instance.RegionRegistry : null;
@@ -662,11 +674,7 @@ namespace SlimeRancherMP.Game.Sync
             {
                 if (SessionIdentity.NormalizeInstanceId(rp.InstanceId) == normInst)
                 {
-                    RegionRegistry.RegionSetId rpReg = (RegionRegistry.RegionSetId)rp.RegionSetId;
-                    if (!Enum.IsDefined(typeof(RegionRegistry.RegionSetId), rpReg) || rpReg == RegionRegistry.RegionSetId.UNSET)
-                    {
-                        rpReg = RegionRegistry.RegionSetId.HOME;
-                    }
+                    RegionRegistry.RegionSetId rpReg = SanitizeRegionSet((RegionRegistry.RegionSetId)rp.RegionSetId);
                     _playerPosBuffer.Add(new PlayerRegionPos
                     {
                         Pos = rp.Position,
@@ -761,14 +769,26 @@ namespace SlimeRancherMP.Game.Sync
             return null;
         }
 
-        private static byte EncodeSlimeVisualState(SlimeModel sm, Transform tr)
+        private byte EncodeSlimeVisualState(SlimeModel sm, Transform tr)
         {
             SlimeFace.SlimeExpression expr = SlimeFace.SlimeExpression.Happy;
             bool gotLiveExpr = false;
 
             if (tr != null && SlimeFaceCurrStateField != null && SlimeFaceStateExprField != null)
             {
-                SlimeFaceAnimator sfa = tr.GetComponent<SlimeFaceAnimator>();
+                SlimeFaceAnimator sfa = null;
+                if (sm != null && sm.actorId > 0)
+                {
+                    if (!_hostFaceAnimators.TryGetValue(sm.actorId, out sfa))
+                    {
+                        sfa = tr.GetComponent<SlimeFaceAnimator>();
+                        _hostFaceAnimators[sm.actorId] = sfa;
+                    }
+                }
+                else
+                {
+                    sfa = tr.GetComponent<SlimeFaceAnimator>();
+                }
                 if (sfa != null)
                 {
                     object stateObj = SlimeFaceCurrStateField.GetValue(sfa);
@@ -821,7 +841,9 @@ namespace SlimeRancherMP.Game.Sync
                 return;
             }
 
-            if (tr != null)
+            // When ActorModel is present and neither ProduceModel nor SlimeModel (plorts, chickens, crates, toys, echoes),
+            // skip GetComponent<ResourceCycle>/GetComponent<SlimeFaceAnimator> completely at 15 Hz.
+            if (am == null && tr != null)
             {
                 ResourceCycle rc = tr.GetComponent<ResourceCycle>();
                 if (rc != null)
@@ -1115,6 +1137,7 @@ namespace SlimeRancherMP.Game.Sync
                     _actorOwners.Remove(actorId);
                 }
                 _hostActorsById.Remove(actorId);
+                _hostFaceAnimators.Remove(actorId);
                 _lastSentActorStates.Remove(actorId);
 
                 using (PacketWriter pw = PacketWriter.Rent())
@@ -1130,6 +1153,8 @@ namespace SlimeRancherMP.Game.Sync
                 {
                     _instanceIdToHostId.Remove(actorObj.GetInstanceID());
                     _remoteActorsByHostId.Remove(hostActorId);
+                    _remotePuppetsByHostId.Remove(hostActorId);
+                    _remoteRegionMembersByHostId.Remove(hostActorId);
                     _pendingDestroyIds[hostActorId] = Time.realtimeSinceStartup + 2.5f;
                     using (PacketWriter pw = PacketWriter.Rent())
                     {
@@ -1505,8 +1530,13 @@ namespace SlimeRancherMP.Game.Sync
                 GameObject go = ResolveExistingClientPuppet(hostActorId, pos, rot);
                 if (go != null)
                 {
-                    SyncClientPuppetRegionWake(go, reg, pos, rot);
-                    PuppetActor puppet = go.GetComponent<PuppetActor>();
+                    SyncClientPuppetRegionWake(hostActorId, go, reg, pos, rot);
+                    PuppetActor puppet;
+                    if (!_remotePuppetsByHostId.TryGetValue(hostActorId, out puppet) || puppet == null)
+                    {
+                        puppet = go.GetComponent<PuppetActor>();
+                        if (puppet != null) _remotePuppetsByHostId[hostActorId] = puppet;
+                    }
                     if (puppet != null)
                     {
                         if (!puppet.IsLocallyOwned)
@@ -1563,7 +1593,10 @@ namespace SlimeRancherMP.Game.Sync
                 }
                 for (int i = 0; i < _cleanupIds.Count; i++)
                 {
-                    _remoteActorsByHostId.Remove(_cleanupIds[i]);
+                    long cid = _cleanupIds[i];
+                    _remoteActorsByHostId.Remove(cid);
+                    _remotePuppetsByHostId.Remove(cid);
+                    _remoteRegionMembersByHostId.Remove(cid);
                 }
                 if (_instanceIdToHostId.Count > _remoteActorsByHostId.Count + 64)
                 {
@@ -1914,12 +1947,13 @@ namespace SlimeRancherMP.Game.Sync
 
         private static RegionRegistry.RegionSetId SanitizeRegionSet(RegionRegistry.RegionSetId reg)
         {
-            if (reg < 0)
+            int raw = (int)reg;
+            if (raw < 0 || raw > 6)
             {
                 if (SceneContext.Instance != null && SceneContext.Instance.RegionRegistry != null)
                 {
                     RegionRegistry.RegionSetId cur = SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId();
-                    if (cur >= 0) return cur;
+                    if ((int)cur >= 0) return cur;
                 }
                 return RegionRegistry.RegionSetId.HOME;
             }

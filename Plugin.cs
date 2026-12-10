@@ -115,6 +115,7 @@ namespace SlimeRancherMP
         public ConfigEntry<bool> SyncActors { get; private set; }
         public ConfigEntry<bool> ShowHud { get; private set; }
         public ConfigEntry<bool> RunInBackground { get; private set; }
+        public ConfigEntry<bool> EnableVanillaOptimizations { get; private set; }
 
         public enum AutoLaunchRole
         {
@@ -198,6 +199,7 @@ namespace SlimeRancherMP
 
             ShowHud = Config.Bind("UI", "ShowHud", true, "Mostrar el HUD compacto de estado multiplayer.");
             RunInBackground = Config.Bind("General", "RunInBackground", true, "Mantener el juego ejecutandose aunque la ventana pierda el foco.");
+            EnableVanillaOptimizations = Config.Bind("Performance", "EnableVanillaOptimizations", true, "Aplicar optimizaciones sin cambios de jugabilidad al motor vanilla de Slime Rancher (menos GC y tirones).");
 
             if (RunInBackground.Value)
             {

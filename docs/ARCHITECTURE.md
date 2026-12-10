@@ -1,4 +1,4 @@
-# Arquitectura Técnica de SlimeRancherMP (v0.4.0)
+# Arquitectura Técnica de SlimeRancherMP (v0.4.1)
 
 ## 1. Visión general ("La partida no es de nadie")
 
@@ -19,7 +19,8 @@ SlimeRancherMP/
 ├── Core/
 │   ├── SessionIdentity.cs             # PlayerUUID, WorldMetadata (WorldUUID/Token/SaveVersion), InstanceId
 │   ├── SessionAuthority.cs            # Autoridad temporal, lista ordenada por JoinSeq para migración
-│   └── SceneRegistry.cs               # Caché O(1) respaldado por GameModel (incluye objetos hibernados)
+│   ├── SceneRegistry.cs               # Caché O(1) con SceneKey sin GC respaldado por GameModel
+│   └── PlayerTargetResolver.cs        # Resolución multi-jugador en Host (sin impacto en single-player)
 ├── Net/
 │   ├── PacketType.cs                  # Enum PacketType (1..49)
 │   ├── NetPacket.cs                   # ProtocolVersion=4, varint, quantized offset, smallest-three quat, PacketWriter pool
@@ -44,7 +45,9 @@ SlimeRancherMP/
 │       ├── PlayerProfileModule.cs     # Vacpack, mejoras y posición por PlayerUUID
 │       └── RemoteRegionModule.cs      # Deshibernación y des-proxy de regiones por jugador remoto en Host
 ├── Patches/
-│   └── GamePatches.cs                 # Parches Harmony (pausa MP, bloqueo CellDirector/SlimeEmotions, eventos Vacuumable)
+│   ├── GamePatches.cs                 # Parches Harmony (pausa MP, bloqueo CellDirector/SlimeEmotions, eventos Vacuumable)
+│   ├── MultiPlayerEnginePatches.cs    # Des-singleplayerización SR1 (CellDirector, SpawnerTrigger, Gold/Feral/Tarr, Drones, ToyShop, Knockout)
+│   └── EngineOptimizationPatches.cs   # Optimizaciones 100% fieles a vanilla (transpilers IL, pooling proxyObj, cero GC/boxing; ver docs/VANILLA_OPTIMIZATIONS.md)
 ├── UI/
 │   └── MultiplayerUI.cs               # Menú F10 (Sala Online / UDP / TCP), chat Y, HUD y QA
 ├── RelayServer/
@@ -54,7 +57,8 @@ SlimeRancherMP/
 │   └── LiteNetLib.dll                 # Embebido como recurso en SlimeRancherMP.dll
 └── docs/
     ├── ARCHITECTURE.md
-    └── ROADMAP.md
+    ├── ROADMAP.md
+    └── VANILLA_OPTIMIZATIONS.md
 ```
 
 ---

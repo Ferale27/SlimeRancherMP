@@ -84,18 +84,18 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(CellDirector), "GetDespawnWeight", new Type[] { typeof(GameObject) })]
         [HarmonyPostfix]
-        private static void CellDirector_GetDespawnWeight_Postfix(CellDirector __instance, GameObject gameObj, ref float __result)
+        private static void CellDirector_GetDespawnWeight_Postfix(CellDirector __instance, GameObject actor, ref float __result)
         {
-            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || gameObj == null) return;
+            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || actor == null) return;
 
             RegionRegistry.RegionSetId regSet = __instance.region != null
                 ? __instance.region.setId
                 : RegionRegistry.RegionSetId.UNSET;
-            float minSqr = PlayerTargetResolver.GetMinSqrDistanceToAnyPlayer(gameObj.transform.position, regSet);
+            float minSqr = PlayerTargetResolver.GetMinSqrDistanceToAnyPlayer(actor.transform.position, regSet);
             if (minSqr >= float.MaxValue * 0.5f) return;
 
             float mult = 1f;
-            Vacuumable vac = gameObj.GetComponent<Vacuumable>();
+            Vacuumable vac = actor.GetComponent<Vacuumable>();
             if (vac != null && CellDirectorGetSizeMultMethod != null)
             {
                 try
@@ -117,10 +117,10 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(PhysicsUtil), "IsPlayerMainCollider", new Type[] { typeof(Collider) })]
         [HarmonyPostfix]
-        private static void PhysicsUtil_IsPlayerMainCollider_Postfix(Collider col, ref bool __result)
+        private static void PhysicsUtil_IsPlayerMainCollider_Postfix(Collider collider, ref bool __result)
         {
             if (__result) return;
-            if (PlayerTargetResolver.HasRemotePlayersInActiveSession() && PlayerTargetResolver.IsRemotePlayerCollider(col))
+            if (PlayerTargetResolver.HasRemotePlayersInActiveSession() && PlayerTargetResolver.IsRemotePlayerCollider(collider))
             {
                 __result = true;
             }
@@ -128,22 +128,22 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(GoldSlimeFlee), "OnTriggerEnter", new Type[] { typeof(Collider) })]
         [HarmonyPostfix]
-        private static void GoldSlimeFlee_OnTriggerEnter_Postfix(GoldSlimeFlee __instance, Collider col)
+        private static void GoldSlimeFlee_OnTriggerEnter_Postfix(GoldSlimeFlee __instance, Collider collider)
         {
-            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || col == null) return;
+            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || collider == null) return;
             if (__instance.IsFleeing()) return;
-            if (PlayerTargetResolver.IsRemotePlayerCollider(col))
+            if (PlayerTargetResolver.IsRemotePlayerCollider(collider))
             {
-                __instance.StartFleeing(col.gameObject);
+                __instance.StartFleeing(collider.gameObject);
             }
         }
 
         [HarmonyPatch(typeof(SpawnerTrigger), "OnTriggerEnter", new Type[] { typeof(Collider) })]
         [HarmonyPostfix]
-        private static void SpawnerTrigger_OnTriggerEnter_Postfix(SpawnerTrigger __instance, Collider col)
+        private static void SpawnerTrigger_OnTriggerEnter_Postfix(SpawnerTrigger __instance, Collider collider)
         {
-            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || col == null) return;
-            if (!PlayerTargetResolver.IsRemotePlayerCollider(col)) return;
+            if (!PlayerTargetResolver.HasRemotePlayersInActiveSession() || __instance == null || collider == null) return;
+            if (!PlayerTargetResolver.IsRemotePlayerCollider(collider)) return;
 
             try
             {

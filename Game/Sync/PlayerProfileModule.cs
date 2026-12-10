@@ -36,6 +36,8 @@ namespace SlimeRancherMP.Game.Sync
         private float _nextProfilePushTime;
         private float _nextDiskSaveTime;
         private bool _dirty;
+        private bool _hasLastSentProfileHash;
+        private int _lastSentProfileHash;
 
         public bool HasPendingProfile { get { return _pendingLocalProfile != null; } }
 
@@ -47,6 +49,8 @@ namespace SlimeRancherMP.Game.Sync
             _nextProfilePushTime = 0f;
             _nextDiskSaveTime = 0f;
             _dirty = false;
+            _hasLastSentProfileHash = false;
+            _lastSentProfileHash = 0;
         }
 
         public WorldMetadata LoadSidecarForSave(string saveKey)
@@ -314,6 +318,64 @@ namespace SlimeRancherMP.Game.Sync
             return Vector3.zero;
         }
 
+        private static int ComputeProfileFingerprint(PlayerProfileData p)
+        {
+            if (p == null) return 0;
+            unchecked
+            {
+                int h = 17;
+                h = h * 31 + (p.InstanceId != null ? p.InstanceId.GetHashCode() : 0);
+                // 0.5m spatial quantization so minor micro-jitter doesn't spam disk/network
+                h = h * 31 + Mathf.RoundToInt(p.Position.x * 2f);
+                h = h * 31 + Mathf.RoundToInt(p.Position.y * 2f);
+                h = h * 31 + Mathf.RoundToInt(p.Position.z * 2f);
+                if (p.SlotIds != null && p.SlotCounts != null)
+                {
+                    int n = Math.Min(p.SlotIds.Length, p.SlotCounts.Length);
+                    h = h * 31 + n;
+                    for (int i = 0; i < n; i++)
+                    {
+                        h = h * 31 + p.SlotIds[i];
+                        h = h * 31 + p.SlotCounts[i];
+                    }
+                }
+                if (p.Upgrades != null)
+                {
+                    h = h * 31 + p.Upgrades.Count;
+                    for (int i = 0; i < p.Upgrades.Count; i++)
+                    {
+                        h = h * 31 + (int)p.Upgrades[i];
+                    }
+                }
+                return h;
+            }
+        }
+
+        private static bool AreProfilesEquivalent(PlayerProfileData a, PlayerProfileData b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            if (!string.Equals(a.InstanceId, b.InstanceId, StringComparison.Ordinal)) return false;
+            if ((a.Position - b.Position).sqrMagnitude > 0.25f) return false;
+
+            int lenA = a.SlotIds != null ? a.SlotIds.Length : 0;
+            int lenB = b.SlotIds != null ? b.SlotIds.Length : 0;
+            if (lenA != lenB) return false;
+            for (int i = 0; i < lenA; i++)
+            {
+                if (a.SlotIds[i] != b.SlotIds[i] || a.SlotCounts[i] != b.SlotCounts[i]) return false;
+            }
+
+            int upA = a.Upgrades != null ? a.Upgrades.Count : 0;
+            int upB = b.Upgrades != null ? b.Upgrades.Count : 0;
+            if (upA != upB) return false;
+            for (int i = 0; i < upA; i++)
+            {
+                if (a.Upgrades[i] != b.Upgrades[i]) return false;
+            }
+            return true;
+        }
+
         public void SendLocalProfileToAuthority()
         {
             if (!SessionAuthority.IsClientMode || !WorldSyncController.IsInWorld()) return;
@@ -323,6 +385,14 @@ namespace SlimeRancherMP.Game.Sync
 
             PlayerProfileData profile = CaptureLocalProfile();
             if (profile == null) return;
+
+            int hash = ComputeProfileFingerprint(profile);
+            if (_hasLastSentProfileHash && hash == _lastSentProfileHash)
+            {
+                return;
+            }
+            _hasLastSentProfileHash = true;
+            _lastSentProfileHash = hash;
 
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -350,8 +420,12 @@ namespace SlimeRancherMP.Game.Sync
                         return true;
                     }
                 }
-                _profilesByUuid[profile.PlayerUuid] = profile;
-                _dirty = true;
+                PlayerProfileData existing;
+                if (!_profilesByUuid.TryGetValue(profile.PlayerUuid, out existing) || !AreProfilesEquivalent(existing, profile))
+                {
+                    _profilesByUuid[profile.PlayerUuid] = profile;
+                    _dirty = true;
+                }
             }
             else if (profile.PlayerUuid == SessionIdentity.LocalPlayerUuid)
             {
