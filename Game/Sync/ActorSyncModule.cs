@@ -63,7 +63,7 @@ namespace SlimeRancherMP.Game.Sync
             return (all != null && all.TryGetValue(actorId, out am)) ? am : null;
         }
 
-        private static long SafeGetActorId(GameObject go)
+        public static long SafeGetActorId(GameObject go)
         {
             if (go == null) return 0;
             return SafeGetActorId(go.GetComponent<Identifiable>());
@@ -99,6 +99,7 @@ namespace SlimeRancherMP.Game.Sync
         private const byte BatchFlagHasResState = 1 << 0;
         private const byte BatchFlagHasScale = 1 << 1;
         private const byte BatchFlagSlimeHappy = 1 << 2;
+        private const byte BatchFlagHasSlimeEmotions = 1 << 3;
         private const byte SlimeDefaultHappyState = (byte)(0x80 | ((int)SlimeFace.SlimeExpression.Happy & 0x1F));
 
         private struct BatchSendEntry
@@ -108,6 +109,10 @@ namespace SlimeRancherMP.Game.Sync
             public Quaternion Rot;
             public float Scale;
             public byte ResState;
+            public bool SendEmotions;
+            public byte HungerByte;
+            public byte AgitationByte;
+            public byte FearByte;
             public RegionRegistry.RegionSetId RegionSet;
             public int PlayerIdx;
         }
@@ -131,6 +136,10 @@ namespace SlimeRancherMP.Game.Sync
             public Quaternion Rot;
             public float Scale;
             public byte ResState;
+            public byte HungerByte;
+            public byte AgitationByte;
+            public byte FearByte;
+            public float ZeroEmotionsUntil;
             public float LastSentTime;
         }
 
@@ -176,6 +185,10 @@ namespace SlimeRancherMP.Game.Sync
         private readonly List<long> _missingSpawnQueryBatch = new List<long>(32);
 
         private float _nextActorBatchTime;
+        private bool _pendingClientSpawnHasEmotions;
+        private float _pendingClientSpawnHunger;
+        private float _pendingClientSpawnAgitation;
+        private float _pendingClientSpawnFear;
 
         public int IndexedRemoteActorCount { get { return _remoteActorsByHostId.Count; } }
 
@@ -226,6 +239,7 @@ namespace SlimeRancherMP.Game.Sync
             _clearActorsScratch.Clear();
             _missingSpawnQueryCooldowns.Clear();
             _missingSpawnQueryBatch.Clear();
+            _pendingClientSpawnHasEmotions = false;
         }
 
         public void ClearClientActorsMap()
@@ -564,6 +578,32 @@ namespace SlimeRancherMP.Game.Sync
             return obj != null && _instanceIdToHostId.ContainsKey(obj.GetInstanceID());
         }
 
+        public GameObject GetRemoteActorByHostId(long hostActorId)
+        {
+            if (hostActorId <= 0) return null;
+            GameObject go;
+            if (_remoteActorsByHostId.TryGetValue(hostActorId, out go) && go != null)
+            {
+                return go;
+            }
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            if (gm != null && ActorModelTransformField != null)
+            {
+                ActorModel am = SafeGetActorModel(gm, hostActorId);
+                if (am != null)
+                {
+                    Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                    if (tr != null && tr.gameObject != null) return tr.gameObject;
+                }
+            }
+            return null;
+        }
+
+        public GameObject GetHostActorById(long hostActorId)
+        {
+            return FindHostActorById(hostActorId);
+        }
+
         public long GetMappedHostActorId(GameObject obj)
         {
             if (obj == null) return 0;
@@ -811,10 +851,10 @@ namespace SlimeRancherMP.Game.Sync
             {
                 if (isFeral) expr = SlimeFace.SlimeExpression.Feral;
                 else if (isGlitch) expr = SlimeFace.SlimeExpression.Glitch;
-                else if (sm.emotionAgitation != null && sm.emotionAgitation.currVal >= 0.5f) expr = SlimeFace.SlimeExpression.Angry;
-                else if (sm.emotionFear != null && sm.emotionFear.currVal >= 0.5f) expr = SlimeFace.SlimeExpression.Scared;
-                else if (sm.emotionHunger != null && sm.emotionHunger.currVal >= 0.66f) expr = SlimeFace.SlimeExpression.Starving;
-                else if (sm.emotionHunger != null && sm.emotionHunger.currVal >= 0.33f) expr = SlimeFace.SlimeExpression.Hungry;
+                else if (sm.emotionAgitation != null && sm.emotionAgitation.currVal > 0.9f) expr = SlimeFace.SlimeExpression.Angry;
+                else if (sm.emotionHunger != null && sm.emotionHunger.currVal > 0.99f) expr = SlimeFace.SlimeExpression.Starving;
+                else if (sm.emotionHunger != null && sm.emotionHunger.currVal > 0.666f) expr = SlimeFace.SlimeExpression.Hungry;
+                else if (sm.emotionFear != null && sm.emotionFear.currVal > 0.6f) expr = SlimeFace.SlimeExpression.Scared;
             }
 
             // Bit 7 (0x80) marks Slime visual state; bits 0..4 = SlimeExpression (0..20); bit 5 = Feral; bit 6 = Glitch
@@ -823,10 +863,39 @@ namespace SlimeRancherMP.Game.Sync
             return (byte)packed;
         }
 
-        private void GetHostActorResourceState(ActorModel am, Transform tr, out float scale, out byte resState)
+        private static byte EncodeEmotionByte(float val)
+        {
+            int b = Mathf.Clamp(Mathf.RoundToInt(val * 255f), 0, 255);
+            // Preserve vanilla SlimeEmotions expression cutoffs across 8-bit quantization
+            if (val > 0.99f && b < 253) b = 253;
+            else if (val > 0.9f && b < 230) b = 230;
+            else if (val > 0.666f && b < 170) b = 170;
+            else if (val > 0.6f && b < 154) b = 154;
+            return (byte)b;
+        }
+
+        private static float DecodeEmotionByte(byte b)
+        {
+            return b / 255f;
+        }
+
+        private void GetHostActorResourceState(
+            ActorModel am,
+            Transform tr,
+            out float scale,
+            out byte resState,
+            out bool hasSlimeEmotions,
+            out byte hungerByte,
+            out byte agitationByte,
+            out byte fearByte)
         {
             scale = (tr != null) ? tr.localScale.x : 1f;
             resState = 255;
+            hasSlimeEmotions = false;
+            hungerByte = 0;
+            agitationByte = 0;
+            fearByte = 0;
+
             ProduceModel pm = am as ProduceModel;
             if (pm != null)
             {
@@ -838,6 +907,10 @@ namespace SlimeRancherMP.Game.Sync
             if (sm != null)
             {
                 resState = EncodeSlimeVisualState(sm, tr);
+                hasSlimeEmotions = true;
+                hungerByte = sm.emotionHunger != null ? EncodeEmotionByte(sm.emotionHunger.currVal) : (byte)0;
+                agitationByte = sm.emotionAgitation != null ? EncodeEmotionByte(sm.emotionAgitation.currVal) : (byte)0;
+                fearByte = sm.emotionFear != null ? EncodeEmotionByte(sm.emotionFear.currVal) : (byte)0;
                 return;
             }
 
@@ -858,12 +931,13 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
-        private static byte ComputeBatchFlags(float scale, byte resState)
+        private static byte ComputeBatchFlags(float scale, byte resState, bool sendEmotions)
         {
             byte flags = 0;
             if (Mathf.Abs(scale - 1f) > 0.005f) flags |= BatchFlagHasScale;
             if (resState == SlimeDefaultHappyState) flags |= BatchFlagSlimeHappy;
             else if (resState != 255) flags |= BatchFlagHasResState;
+            if (sendEmotions) flags |= BatchFlagHasSlimeEmotions;
             return flags;
         }
 
@@ -873,6 +947,7 @@ namespace SlimeRancherMP.Game.Sync
             size += 1 + 6 + 4; // flags + quantized offset (3*int16) + smallest-three quat (uint32)
             if ((flags & BatchFlagHasScale) != 0) size += 2;
             if ((flags & BatchFlagHasResState) != 0) size += 1;
+            if ((flags & BatchFlagHasSlimeEmotions) != 0) size += 3;
             return size;
         }
 
@@ -899,17 +974,40 @@ namespace SlimeRancherMP.Game.Sync
                 Quaternion rot = am.GetRot();
                 float scale;
                 byte resState;
+                bool hasSlimeEmotions;
+                byte hungerByte;
+                byte agitationByte;
+                byte fearByte;
                 Transform tr = GetHostActorTransform(am);
-                GetHostActorResourceState(am, tr, out scale, out resState);
+                GetHostActorResourceState(am, tr, out scale, out resState, out hasSlimeEmotions, out hungerByte, out agitationByte, out fearByte);
 
                 SentState prev;
                 bool hasPrev = _lastSentActorStates.TryGetValue(am.actorId, out prev);
+
+                bool emotionsChanged = hasSlimeEmotions && (!hasPrev
+                    || Math.Abs(hungerByte - prev.HungerByte) >= 4
+                    || Math.Abs(agitationByte - prev.AgitationByte) >= 4
+                    || Math.Abs(fearByte - prev.FearByte) >= 4
+                    || ((hungerByte == 0) != (prev.HungerByte == 0))
+                    || ((agitationByte == 0) != (prev.AgitationByte == 0))
+                    || ((fearByte == 0) != (prev.FearByte == 0)));
+
+                float zeroEmotionsUntil = 0f;
+                bool hasNonZeroEmotions = hungerByte != 0 || agitationByte != 0 || fearByte != 0;
+                if (hasSlimeEmotions && !hasNonZeroEmotions && hasPrev)
+                {
+                    bool prevHadNonZero = prev.HungerByte != 0 || prev.AgitationByte != 0 || prev.FearByte != 0;
+                    if (prevHadNonZero) zeroEmotionsUntil = now + 2.0f;
+                    else if (now < prev.ZeroEmotionsUntil) zeroEmotionsUntil = prev.ZeroEmotionsUntil;
+                }
+                bool sendEmotions = hasSlimeEmotions && (hasNonZeroEmotions || now < zeroEmotionsUntil);
 
                 bool moved = !hasPrev
                     || (pos - prev.Pos).sqrMagnitude > 0.002f
                     || Quaternion.Angle(rot, prev.Rot) > 1.5f
                     || Mathf.Abs(scale - prev.Scale) > 0.02f
                     || resState != prev.ResState
+                    || emotionsChanged
                     || (now - prev.LastSentTime) >= 0.9f;
 
                 if (moved)
@@ -926,6 +1024,10 @@ namespace SlimeRancherMP.Game.Sync
                         Rot = rot,
                         Scale = scale,
                         ResState = resState,
+                        SendEmotions = sendEmotions,
+                        HungerByte = hungerByte,
+                        AgitationByte = agitationByte,
+                        FearByte = fearByte,
                         RegionSet = regSet,
                         PlayerIdx = pIdx
                     });
@@ -936,6 +1038,10 @@ namespace SlimeRancherMP.Game.Sync
                         Rot = rot,
                         Scale = scale,
                         ResState = resState,
+                        HungerByte = hungerByte,
+                        AgitationByte = agitationByte,
+                        FearByte = fearByte,
+                        ZeroEmotionsUntil = zeroEmotionsUntil,
                         LastSentTime = now
                     };
                 }
@@ -976,7 +1082,7 @@ namespace SlimeRancherMP.Game.Sync
                     {
                         break;
                     }
-                    byte flags = ComputeBatchFlags(e.Scale, e.ResState);
+                    byte flags = ComputeBatchFlags(e.Scale, e.ResState, e.SendEmotions);
                     int entryBytes = EstimateCompressedEntryBytes(e.Model.actorId, flags);
                     if (end > idx && (byteCount + entryBytes) > MaxUdpBatchPayloadBytes)
                     {
@@ -997,7 +1103,7 @@ namespace SlimeRancherMP.Game.Sync
                     for (int i = idx; i < end; i++)
                     {
                         BatchSendEntry e = _batchSendEntries[i];
-                        byte flags = ComputeBatchFlags(e.Scale, e.ResState);
+                        byte flags = ComputeBatchFlags(e.Scale, e.ResState, e.SendEmotions);
                         pw.WriteVarUInt64((ulong)e.Model.actorId);
                         pw.WriteByte(flags);
                         pw.WriteQuantizedOffset(e.Pos, origin);
@@ -1009,6 +1115,12 @@ namespace SlimeRancherMP.Game.Sync
                         if ((flags & BatchFlagHasResState) != 0)
                         {
                             pw.WriteByte(e.ResState);
+                        }
+                        if ((flags & BatchFlagHasSlimeEmotions) != 0)
+                        {
+                            pw.WriteByte(e.HungerByte);
+                            pw.WriteByte(e.AgitationByte);
+                            pw.WriteByte(e.FearByte);
                         }
                     }
 
@@ -1059,6 +1171,20 @@ namespace SlimeRancherMP.Game.Sync
 
         public void RequestHostSpawnActor(Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, Vector3 vel)
         {
+            RequestHostSpawnActor(ident, reg, pos, rot, vel, false, 0f, 0f, 0f);
+        }
+
+        public void RequestHostSpawnActor(
+            Identifiable.Id ident,
+            RegionRegistry.RegionSetId reg,
+            Vector3 pos,
+            Quaternion rot,
+            Vector3 vel,
+            bool hasEmotions,
+            float hunger,
+            float agitation,
+            float fear)
+        {
             NetworkManager net = NetworkManager.Instance;
             if (net == null || !SessionAuthority.IsClientMode || WorldSyncController.IsApplyingRemote) return;
             if (Plugin.Instance == null || !Plugin.Instance.SyncActors.Value) return;
@@ -1072,6 +1198,13 @@ namespace SlimeRancherMP.Game.Sync
                 pw.WriteVector3(pos);
                 pw.WriteQuaternion(rot);
                 pw.WriteVector3(vel);
+                if (hasEmotions)
+                {
+                    pw.WriteBool(true);
+                    pw.WriteSingle(hunger);
+                    pw.WriteSingle(agitation);
+                    pw.WriteSingle(fear);
+                }
                 net.SendReliable(PacketType.ClientSpawnActorRequest, pw.ToArray(), -1);
             }
         }
@@ -1089,6 +1222,39 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        private static void ApplyEmotionsToHostActor(ActorModel spawnedModel, GameObject go, float hunger, float agitation, float fear)
+        {
+            float clampedH = Mathf.Clamp01(hunger);
+            float clampedA = Mathf.Clamp01(agitation);
+            float clampedF = Mathf.Clamp01(fear);
+
+            SlimeModel sm = spawnedModel as SlimeModel;
+            if (sm != null)
+            {
+                if (sm.emotionHunger != null) sm.emotionHunger.currVal = clampedH;
+                if (sm.emotionAgitation != null) sm.emotionAgitation.currVal = clampedA;
+                if (sm.emotionFear != null) sm.emotionFear.currVal = clampedF;
+            }
+            else if (go != null)
+            {
+                SlimeEmotions se = go.GetComponent<SlimeEmotions>();
+                if (se != null)
+                {
+                    IEnumerable<SlimeEmotions.EmotionState> states = se.GetAll();
+                    if (states != null)
+                    {
+                        foreach (SlimeEmotions.EmotionState st in states)
+                        {
+                            if (st == null) continue;
+                            if (st.emotion == SlimeEmotions.Emotion.HUNGER) st.currVal = clampedH;
+                            else if (st.emotion == SlimeEmotions.Emotion.AGITATION) st.currVal = clampedA;
+                            else if (st.emotion == SlimeEmotions.Emotion.FEAR) st.currVal = clampedF;
+                        }
+                    }
+                }
+            }
+        }
+
         public void NotifyLocalActorSpawned(long actorId, Identifiable.Id ident, RegionRegistry.RegionSetId regionSetId, Vector3 pos, Quaternion rot, GameObject go)
         {
             NetworkManager net = NetworkManager.Instance;
@@ -1101,10 +1267,18 @@ namespace SlimeRancherMP.Game.Sync
 
             float scale;
             byte resState;
+            bool hasSlimeEmotions;
+            byte hungerByte;
+            byte agitationByte;
+            byte fearByte;
             ActorModel spawnedModel = (SceneContext.Instance != null && SceneContext.Instance.GameModel != null)
                 ? SafeGetActorModel(SceneContext.Instance.GameModel, actorId)
                 : null;
-            GetHostActorResourceState(spawnedModel, go != null ? go.transform : null, out scale, out resState);
+            if (_pendingClientSpawnHasEmotions)
+            {
+                ApplyEmotionsToHostActor(spawnedModel, go, _pendingClientSpawnHunger, _pendingClientSpawnAgitation, _pendingClientSpawnFear);
+            }
+            GetHostActorResourceState(spawnedModel, go != null ? go.transform : null, out scale, out resState, out hasSlimeEmotions, out hungerByte, out agitationByte, out fearByte);
 
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -1116,6 +1290,12 @@ namespace SlimeRancherMP.Game.Sync
                 pw.WriteQuaternion(rot);
                 pw.WriteSingle(scale);
                 pw.WriteByte(resState);
+                if (hasSlimeEmotions)
+                {
+                    pw.WriteByte(hungerByte);
+                    pw.WriteByte(agitationByte);
+                    pw.WriteByte(fearByte);
+                }
                 net.SendReliable(PacketType.ActorSpawned, pw.ToArray(), -1);
             }
         }
@@ -1180,13 +1360,31 @@ namespace SlimeRancherMP.Game.Sync
                         Quaternion rot = pr.ReadQuaternion();
                         float scale = pr.ReadSingle();
                         byte resState = pr.ReadByte();
+                        bool hasSlimeEmotions = false;
+                        byte hByte = 0;
+                        byte aByte = 0;
+                        byte fByte = 0;
+                        if (Identifiable.IsSlime(ident) && pr.HasBytes(3))
+                        {
+                            hasSlimeEmotions = true;
+                            hByte = pr.ReadByte();
+                            aByte = pr.ReadByte();
+                            fByte = pr.ReadByte();
+                        }
                         if (instId == SessionIdentity.LocalInstanceId)
                         {
                             GameObject go = EnsurePuppetActor(hostActorId, ident, reg, pos, rot);
                             if (go != null)
                             {
                                 PuppetActor puppet = go.GetComponent<PuppetActor>();
-                                if (puppet != null) puppet.ApplyRemoteResourceState(resState, scale);
+                                if (puppet != null)
+                                {
+                                    if (hasSlimeEmotions)
+                                    {
+                                        puppet.ApplyRemoteSlimeEmotions(DecodeEmotionByte(hByte), DecodeEmotionByte(aByte), DecodeEmotionByte(fByte));
+                                    }
+                                    puppet.ApplyRemoteResourceState(resState, scale);
+                                }
                             }
                         }
                     }
@@ -1222,9 +1420,20 @@ namespace SlimeRancherMP.Game.Sync
                         Vector3 pos = pr.ReadVector3();
                         Quaternion rot = pr.ReadQuaternion();
                         Vector3 vel = pr.ReadVector3();
+                        bool hasEmotions = false;
+                        float hunger = 0f;
+                        float agitation = 0f;
+                        float fear = 0f;
+                        if (pr.HasBytes(1) && pr.ReadBool() && pr.HasBytes(12))
+                        {
+                            hasEmotions = true;
+                            hunger = pr.ReadSingle();
+                            agitation = pr.ReadSingle();
+                            fear = pr.ReadSingle();
+                        }
                         if (SessionAuthority.HasAuthorityOver(instId) && WorldSyncController.IsSyncableIdent(ident))
                         {
-                            SpawnActorFromClientRequest(ident, reg, pos, rot, vel);
+                            SpawnActorFromClientRequest(ident, reg, pos, rot, vel, hasEmotions, hunger, agitation, fear);
                         }
                     }
                     return true;
@@ -1437,7 +1646,11 @@ namespace SlimeRancherMP.Game.Sync
                 Transform tr = GetHostActorTransform(am);
                 float scale;
                 byte resState;
-                GetHostActorResourceState(am, tr, out scale, out resState);
+                bool hasSlimeEmotions;
+                byte hungerByte;
+                byte agitationByte;
+                byte fearByte;
+                GetHostActorResourceState(am, tr, out scale, out resState, out hasSlimeEmotions, out hungerByte, out agitationByte, out fearByte);
                 RegionRegistry.RegionSetId reg = SanitizeRegionSet(am.currRegionSetId);
 
                 using (PacketWriter pw = PacketWriter.Rent())
@@ -1450,6 +1663,12 @@ namespace SlimeRancherMP.Game.Sync
                     pw.WriteQuaternion(am.GetRot());
                     pw.WriteSingle(scale);
                     pw.WriteByte(resState);
+                    if (hasSlimeEmotions)
+                    {
+                        pw.WriteByte(hungerByte);
+                        pw.WriteByte(agitationByte);
+                        pw.WriteByte(fearByte);
+                    }
                     net.SendToPeer(senderPeerId, PacketType.ActorSpawned, pw.ToArray());
                 }
             }
@@ -1524,6 +1743,18 @@ namespace SlimeRancherMP.Game.Sync
                 {
                     resState = 255;
                 }
+                bool hasSlimeEmotions = false;
+                byte hByte = 0;
+                byte aByte = 0;
+                byte fByte = 0;
+                if ((flags & BatchFlagHasSlimeEmotions) != 0)
+                {
+                    if (!pr.HasBytes(3)) break;
+                    hasSlimeEmotions = true;
+                    hByte = pr.ReadByte();
+                    aByte = pr.ReadByte();
+                    fByte = pr.ReadByte();
+                }
 
                 if (!sameInstance) continue;
 
@@ -1542,6 +1773,10 @@ namespace SlimeRancherMP.Game.Sync
                         if (!puppet.IsLocallyOwned)
                         {
                             puppet.SetTarget(pos, rot);
+                        }
+                        if (hasSlimeEmotions)
+                        {
+                            puppet.ApplyRemoteSlimeEmotions(DecodeEmotionByte(hByte), DecodeEmotionByte(aByte), DecodeEmotionByte(fByte));
                         }
                         puppet.ApplyRemoteResourceState(resState, scale);
                     }
@@ -1662,7 +1897,16 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
-        private static void SpawnActorFromClientRequest(Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, Vector3 vel)
+        private void SpawnActorFromClientRequest(
+            Identifiable.Id ident,
+            RegionRegistry.RegionSetId reg,
+            Vector3 pos,
+            Quaternion rot,
+            Vector3 vel,
+            bool hasEmotions,
+            float hunger,
+            float agitation,
+            float fear)
         {
             if (!WorldSyncController.IsInWorld() || GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return;
             GameObject prefab = GameContext.Instance.LookupDirector.GetPrefab(ident);
@@ -1694,7 +1938,19 @@ namespace SlimeRancherMP.Game.Sync
             }
 
             reg = SanitizeRegionSet(reg);
-            GameObject spawned = SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, rot, false);
+            GameObject spawned = null;
+            _pendingClientSpawnHasEmotions = hasEmotions;
+            _pendingClientSpawnHunger = hunger;
+            _pendingClientSpawnAgitation = agitation;
+            _pendingClientSpawnFear = fear;
+            try
+            {
+                spawned = SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, rot, false);
+            }
+            finally
+            {
+                _pendingClientSpawnHasEmotions = false;
+            }
             if (spawned != null)
             {
                 Rigidbody rb = spawned.GetComponent<Rigidbody>();

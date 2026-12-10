@@ -50,6 +50,7 @@ namespace SlimeRancherMP.Net
         WorldReplicaSync = 46,
         HostMigrationNotice = 47,
         ExchangeSync = 48,
-        ExchangeSelectOffer = 49
+        ExchangeSelectOffer = 49,
+        GlintSync = 50
     }
 }

@@ -17,6 +17,7 @@ namespace SlimeRancherMP.Game
         private static readonly MethodInfo ResourceCycleDetachMethod = AccessTools.Method(typeof(ResourceCycle), "DetachFromJoint");
         private static readonly FieldInfo ResourceCycleModelField = AccessTools.Field(typeof(ResourceCycle), "model");
         private static readonly MethodInfo ResourceCycleSetRottenMethod = AccessTools.Method(typeof(ResourceCycle), "SetRotten", new Type[] { typeof(bool) });
+        private static readonly FieldInfo IdentifiableModelField = AccessTools.Field(typeof(Identifiable), "model");
 
         public static void DetachResourceFromJoint(ResourceCycle rc)
         {
@@ -66,7 +67,9 @@ namespace SlimeRancherMP.Game
         private SlimeAppearanceApplicator _appearanceApp;
         private SlimeFeral _slimeFeral;
         private Identifiable _identifiable;
+        private SlimeModel _slimeModel;
         private byte _lastAppliedSlimeState = 255;
+        private byte _desiredSlimeState = 255;
         private bool _detachedResourceJoint;
 
         private void Awake()
@@ -211,8 +214,42 @@ namespace SlimeRancherMP.Game
             }
         }
 
+        private SlimeModel GetSlimeModel()
+        {
+            if (_slimeModel != null) return _slimeModel;
+            if (_identifiable == null) _identifiable = GetComponent<Identifiable>();
+            if (_identifiable != null && IdentifiableModelField != null)
+            {
+                _slimeModel = IdentifiableModelField.GetValue(_identifiable) as SlimeModel;
+            }
+            if (_slimeModel == null && SceneContext.Instance != null && SceneContext.Instance.GameModel != null)
+            {
+                _slimeModel = Sync.ActorSyncModule.SafeGetActorModel(SceneContext.Instance.GameModel, HostActorId) as SlimeModel;
+            }
+            return _slimeModel;
+        }
+
+        public void ApplyRemoteSlimeEmotions(float hunger, float agitation, float fear)
+        {
+            if (!enabled) return;
+            SlimeModel sm = GetSlimeModel();
+            if (sm == null) return;
+            if (sm.emotionHunger != null) sm.emotionHunger.currVal = Mathf.Clamp01(hunger);
+            if (sm.emotionAgitation != null) sm.emotionAgitation.currVal = Mathf.Clamp01(agitation);
+            if (sm.emotionFear != null) sm.emotionFear.currVal = Mathf.Clamp01(fear);
+        }
+
+        public void ReapplySlimeVisualState()
+        {
+            if (_desiredSlimeState == 255) return;
+            byte desired = _desiredSlimeState;
+            _lastAppliedSlimeState = 255;
+            ApplyRemoteSlimeVisualState(desired);
+        }
+
         private void ApplyRemoteSlimeVisualState(byte packed)
         {
+            _desiredSlimeState = packed;
             if (packed == _lastAppliedSlimeState) return;
             _lastAppliedSlimeState = packed;
 
@@ -220,15 +257,10 @@ namespace SlimeRancherMP.Game
             bool isFeral = (packed & 0x20) != 0;
             bool isGlitch = (packed & 0x40) != 0;
 
-            if (_identifiable == null) _identifiable = GetComponent<Identifiable>();
-            if (_identifiable != null && SceneContext.Instance != null && SceneContext.Instance.GameModel != null)
+            SlimeModel sm = GetSlimeModel();
+            if (sm != null && sm.isGlitch != isGlitch)
             {
-                ActorModel am = Sync.ActorSyncModule.SafeGetActorModel(SceneContext.Instance.GameModel, HostActorId);
-                SlimeModel sm = am as SlimeModel;
-                if (sm != null && sm.isGlitch != isGlitch)
-                {
-                    sm.isGlitch = isGlitch;
-                }
+                sm.isGlitch = isGlitch;
             }
 
             if (_slimeFeral == null) _slimeFeral = GetComponent<SlimeFeral>();

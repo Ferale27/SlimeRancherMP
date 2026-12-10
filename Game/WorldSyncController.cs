@@ -44,6 +44,9 @@ namespace SlimeRancherMP.Game
         private readonly SaveSyncModule _saves = new SaveSyncModule();
         private readonly PlayerProfileModule _profiles = new PlayerProfileModule();
         private readonly RemoteRegionModule _regions = new RemoteRegionModule();
+        private readonly GlintSyncModule _glints = new GlintSyncModule();
+
+        public GlintSyncModule Glints { get { return _glints; } }
 
         private float _nextPlayerSendTime;
         private float _nextAvatarCheckTime;
@@ -324,6 +327,7 @@ namespace SlimeRancherMP.Game
             _saves.Reset();
             _profiles.Reset();
             _regions.Reset();
+            _glints.Reset();
             _wasInWorld = false;
             SceneRegistry.Invalidate();
         }
@@ -392,6 +396,7 @@ namespace SlimeRancherMP.Game
             _saves.Tick(net, _profiles);
             _regions.Tick(net, now);
             _actors.Tick(net, now);
+            _glints.Tick(now);
             _progress.Tick(net, now);
             _profiles.Tick(now);
         }
@@ -490,6 +495,7 @@ namespace SlimeRancherMP.Game
             IsSuppressingRemotePodSpawns = false;
 
             _actors.PromoteClientActorsToHostAuthority();
+            _glints.PromoteClientToAuthority();
             _regions.Reset();
             _progress.Reset();
             SceneRegistry.RebuildNow();
@@ -545,6 +551,7 @@ namespace SlimeRancherMP.Game
                 _profiles.ApplyPendingProfileIfAny();
                 _progress.ApplyPendingWorldModelIfAny();
                 _progress.ApplyPendingExchangeIfAny();
+                _glints.RequestSnapshotFromHost();
                 net.AddSystemChat("Mundo sincronizado correctamente.");
                 Plugin.Log.LogInfo("[SRMP] Cliente cargo partida remota. Actores indexados: " + _actors.IndexedRemoteActorCount);
             }
@@ -604,6 +611,7 @@ namespace SlimeRancherMP.Game
         public void SendOwnedActorUpdate(long hostActorId, Vector3 pos, Quaternion rot) { _actors.SendOwnedActorUpdate(hostActorId, pos, rot); }
         public void ReleaseActorOwnership(long hostActorId, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.ReleaseActorOwnership(hostActorId, pos, rot, vel); }
         public void RequestHostSpawnActor(Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, Vector3 vel) { _actors.RequestHostSpawnActor(ident, reg, pos, rot, vel); }
+        public void RequestHostSpawnActor(Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, Vector3 vel, bool hasEmotions, float hunger, float agitation, float fear) { _actors.RequestHostSpawnActor(ident, reg, pos, rot, vel, hasEmotions, hunger, agitation, fear); }
         public void RequestBreakCrateOnHost(long hostActorId) { _actors.RequestBreakCrateOnHost(hostActorId); }
         public void NotifyLocalActorSpawned(long actorId, Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, GameObject go) { _actors.NotifyLocalActorSpawned(actorId, ident, reg, pos, rot, go); }
         public void NotifyLocalActorDestroyed(GameObject actorObj) { _actors.NotifyLocalActorDestroyed(actorObj); }
@@ -644,6 +652,7 @@ namespace SlimeRancherMP.Game
 
             if (_saves.HandlePacket(type, pr, _actors, _profiles)) return;
             if (_actors.HandlePacket(type, senderPeerId, pr)) return;
+            if (_glints.HandlePacket(type, senderPeerId, pr, _actors)) return;
             if (_ranch.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;
             if (_progress.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;
             if (_profiles.HandlePacket(type, senderPeerId, pr)) return;

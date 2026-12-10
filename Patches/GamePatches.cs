@@ -807,6 +807,18 @@ namespace SlimeRancherMP.Patches
             return !IsClientSyncingActors();
         }
 
+        [HarmonyPatch(typeof(SlimeFaceAnimator), "Start")]
+        [HarmonyPostfix]
+        private static void SlimeFaceAnimator_Start_Postfix(SlimeFaceAnimator __instance)
+        {
+            if (!IsClientSyncingActors() || __instance == null) return;
+            PuppetActor puppet = __instance.GetComponentInParent<PuppetActor>();
+            if (puppet != null)
+            {
+                puppet.ReapplySlimeVisualState();
+            }
+        }
+
         [HarmonyPatch(typeof(SlimeFaceAnimator), "RegistryUpdate")]
         [HarmonyPrefix]
         private static bool SlimeFaceAnimator_RegistryUpdate_Prefix()
@@ -985,7 +997,29 @@ namespace SlimeRancherMP.Patches
                     reg = SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId();
                 }
 
-                WorldSyncController.Instance.RequestHostSpawnActor(ident, reg, safePos, spawnedObj.transform.rotation, vel);
+                bool hasEmotions = false;
+                float hunger = 0f;
+                float agitation = 0f;
+                float fear = 0f;
+                SlimeEmotions se = spawnedObj.GetComponent<SlimeEmotions>();
+                if (se != null)
+                {
+                    System.Collections.Generic.IEnumerable<SlimeEmotions.EmotionState> states = se.GetAll();
+                    if (states != null)
+                    {
+                        foreach (SlimeEmotions.EmotionState st in states)
+                        {
+                            if (st == null) continue;
+                            if (st.emotion == SlimeEmotions.Emotion.HUNGER) { hunger = st.currVal; hasEmotions = true; }
+                            else if (st.emotion == SlimeEmotions.Emotion.AGITATION) { agitation = st.currVal; hasEmotions = true; }
+                            else if (st.emotion == SlimeEmotions.Emotion.FEAR) { fear = st.currVal; hasEmotions = true; }
+                        }
+                    }
+                }
+
+                WorldSyncController.Instance.RequestHostSpawnActor(
+                    ident, reg, safePos, spawnedObj.transform.rotation, vel,
+                    hasEmotions, hunger, agitation, fear);
                 WorldSyncController.DestroyTempClientObject(spawnedObj);
             }
         }
