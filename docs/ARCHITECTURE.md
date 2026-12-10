@@ -25,7 +25,8 @@ SlimeRancherMP/
 │   ├── NetPacket.cs                   # ProtocolVersion=4, varint, quantized offset, smallest-three quat, PacketWriter pool
 │   ├── ITransport.cs                  # Interfaz de transporte (Steam P2P / LiteNetLib UDP / TCP LAN)
 │   ├── SteamTransport.cs              # Transporte P2P + Lobbies nativos de Steamworks (AppID 433340, invitaciones y códigos)
-│   ├── LiteNetLibTransport.cs         # Transporte UDP con chunking, NAT punchthrough, relay fallback y migración de sala
+│   ├── NatTraversalHelper.cs          # STUN RFC 5389, UPnP IGD (SSDP/SOAP), IPv6 global y detección de VPN (Radmin/Tailscale/ZeroTier)
+│   ├── LiteNetLibTransport.cs         # Transporte UDP dual-stack IPv6, P2P sin servidor (Hole Punching), NAT punchthrough y relay fallback
 │   ├── NetworkTransport.cs            # Implementación TCP length-prefixed de ITransport (LAN)
 │   ├── CloudSyncClient.cs             # Cliente HTTP opcional (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}, 409 conflict)
 │   └── NetworkManager.cs              # Handshake con UUIDs, migración de Host en caliente, salas online/LAN, roster y chat

@@ -68,6 +68,27 @@ namespace SlimeRancherMP.Net
         private int _nextPeerId = 2; // Host is always PlayerId 1; clients start at 2
         private int _nextMsgId = 1;
 
+        private sealed class PunchTarget
+        {
+            public IPEndPoint EndPoint;
+            public float ExpiresAt;
+        }
+
+        private static readonly byte[] PunchMagicBytes = new byte[] { 0x53, 0x52, 0x4D, 0x50 }; // "SRMP"
+
+        private readonly object _probeLock = new object();
+        private bool _serverlessP2PMode;
+        private bool _p2pProbeInProgress;
+        private bool _p2pProbeReady;
+        private P2PEndpointBundle _probedBundle;
+        private P2PEndpointBundle _pendingHostBundle;
+        private readonly List<PunchTarget> _hostPunchTargets = new List<PunchTarget>(8);
+        private readonly List<IPEndPoint> _clientRaceTargets = new List<IPEndPoint>(4);
+        private readonly List<NetPeer> _clientRacePeers = new List<NetPeer>(4);
+        private bool _clientRacingP2P;
+        private float _clientRaceDeadline;
+        private float _nextPunchTickTime;
+
         private bool _onlineMode;
         private bool _usingRelayFallback;
         private bool _clientAwaitingPunch;
@@ -81,8 +102,12 @@ namespace SlimeRancherMP.Net
         private float _nextHeartbeatTime;
 
         public NetworkRole Role { get; private set; }
-        public bool IsRunning { get { return _net != null && _net.IsRunning && Role != NetworkRole.Offline; } }
+        public bool IsRunning { get { return Role != NetworkRole.Offline && (_p2pProbeInProgress || (_net != null && _net.IsRunning)); } }
         public bool IsOnlineRoomMode { get { return _onlineMode; } }
+        public bool IsServerlessP2PMode { get { return _serverlessP2PMode; } }
+        public string LocalP2PCode { get; private set; }
+        public string LocalP2PDiagnosis { get; private set; }
+        public P2PEndpointBundle LocalP2PBundle { get; private set; }
         public string RoomCode { get { return _roomCode; } }
         public bool IsUsingRelayFallback { get { return _usingRelayFallback; } }
 
@@ -90,6 +115,11 @@ namespace SlimeRancherMP.Net
         {
             get
             {
+                if (_serverlessP2PMode)
+                {
+                    if (_p2pProbeInProgress) return "P2P (analizando...)";
+                    return Role == NetworkRole.Host ? "P2P Directo (Host)" : "P2P Directo";
+                }
                 if (!_onlineMode)
                 {
                     return _net != null ? ("UDP :" + _net.LocalPort) : "UDP";
@@ -126,7 +156,8 @@ namespace SlimeRancherMP.Net
             _net.UnconnectedMessagesEnabled = true;
             _net.AutoRecycle = true;
             _net.UnsyncedEvents = false;
-            _net.IPv6Enabled = false;
+            _net.ReuseAddress = true;
+            _net.IPv6Enabled = NetManager.IPv6Support;
             _net.DisconnectTimeout = 15000;
             _net.PingInterval = 1500;
             _net.UpdateTime = 15;
@@ -134,17 +165,29 @@ namespace SlimeRancherMP.Net
             _net.NatPunchModule.Init(_natListener);
         }
 
+        private bool StartNetSafe(int port)
+        {
+            if (_net.Start(port)) return true;
+            if (_net.IPv6Enabled)
+            {
+                _net.IPv6Enabled = false;
+                if (_net.Start(port)) return true;
+            }
+            return false;
+        }
+
         public bool StartHost(int port, out string error)
         {
             Stop();
             error = null;
             _onlineMode = false;
+            _serverlessP2PMode = false;
             _roomCode = "";
 
             try
             {
                 ConfigureNetManager();
-                if (!_net.Start(port))
+                if (!StartNetSafe(port))
                 {
                     error = "No se pudo abrir el puerto UDP " + port + ".";
                     Stop();
@@ -159,6 +202,112 @@ namespace SlimeRancherMP.Net
                 Stop();
                 return false;
             }
+        }
+
+        public bool StartServerlessP2PHost(int preferredPort, out string error)
+        {
+            Stop();
+            error = null;
+            _onlineMode = false;
+            _serverlessP2PMode = true;
+            _p2pProbeInProgress = true;
+            _p2pProbeReady = false;
+            _roomCode = "";
+            LocalP2PCode = "";
+            LocalP2PBundle = null;
+            LocalP2PDiagnosis = "Analizando red (UPnP / STUN / IPv6 / VPN)...";
+            Role = NetworkRole.Host;
+
+            int portToProbe = (preferredPort > 0 && preferredPort <= 65535) ? preferredPort : 27015;
+            ThreadPool.QueueUserWorkItem(delegate (object state)
+            {
+                P2PEndpointBundle bundle = NatTraversalHelper.ProbeEndpointsSync(portToProbe, true);
+                lock (_probeLock)
+                {
+                    _probedBundle = bundle;
+                    _p2pProbeReady = true;
+                }
+            });
+            return true;
+        }
+
+        public bool ConnectServerlessP2P(string hostCode, out string error)
+        {
+            Stop();
+            error = null;
+            P2PEndpointBundle hostBundle;
+            if (!P2PEndpointBundle.TryDecodeCode(hostCode, out hostBundle))
+            {
+                error = "Codigo P2P invalido (debe empezar por SRMP-).";
+                return false;
+            }
+
+            List<IPEndPoint> cands = hostBundle.BuildCandidateEndPoints();
+            if (cands.Count == 0)
+            {
+                error = "El codigo P2P no contiene ninguna direccion valida.";
+                return false;
+            }
+
+            _onlineMode = false;
+            _serverlessP2PMode = true;
+            _p2pProbeInProgress = true;
+            _p2pProbeReady = false;
+            _pendingHostBundle = hostBundle;
+            _roomCode = "";
+            LocalP2PCode = "";
+            LocalP2PBundle = null;
+            LocalP2PDiagnosis = "Analizando red y abriendo puerto local P2P...";
+            Role = NetworkRole.Client;
+
+            ThreadPool.QueueUserWorkItem(delegate (object state)
+            {
+                P2PEndpointBundle localBundle = NatTraversalHelper.ProbeEndpointsSync(0, false);
+                lock (_probeLock)
+                {
+                    _probedBundle = localBundle;
+                    _p2pProbeReady = true;
+                }
+            });
+            return true;
+        }
+
+        public bool AddServerlessClientPunchCode(string clientCode, out string message)
+        {
+            message = null;
+            if (Role != NetworkRole.Host || _net == null || !_net.IsRunning)
+            {
+                message = "Primero crea un Host P2P activo.";
+                return false;
+            }
+            P2PEndpointBundle clientBundle;
+            if (!P2PEndpointBundle.TryDecodeCode(clientCode, out clientBundle))
+            {
+                message = "Codigo de respuesta del cliente invalido.";
+                return false;
+            }
+
+            List<IPEndPoint> targets = clientBundle.BuildCandidateEndPoints();
+            if (targets.Count == 0)
+            {
+                message = "El codigo del cliente no tiene direcciones validas.";
+                return false;
+            }
+
+            float expires = UnityEngine.Time.realtimeSinceStartup + 20.0f;
+            int added = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                IPEndPoint ep = targets[i];
+                if (ep.AddressFamily == AddressFamily.InterNetworkV6 && !_net.IPv6Enabled) continue;
+                _hostPunchTargets.Add(new PunchTarget { EndPoint = ep, ExpiresAt = expires });
+                try { _net.SendUnconnectedMessage(PunchMagicBytes, ep); } catch { }
+                added++;
+            }
+
+            _nextPunchTickTime = UnityEngine.Time.realtimeSinceStartup + 0.25f;
+            message = "Abriendo paso UDP (Hole Punching) hacia " + added + " endpoint(s) durante 20s...";
+            return added > 0;
         }
 
         public bool StartOnlineHost(string relayHost, int relayPort, out string error)
@@ -209,7 +358,7 @@ namespace SlimeRancherMP.Net
             try
             {
                 ConfigureNetManager();
-                if (!_net.Start(0))
+                if (!StartNetSafe(0))
                 {
                     error = "No se pudo iniciar socket UDP cliente.";
                     Stop();
@@ -217,6 +366,7 @@ namespace SlimeRancherMP.Net
                 }
 
                 Role = NetworkRole.Client;
+                _serverlessP2PMode = false;
                 _directServerPeer = _net.Connect(host, port, RelayProtocol.GameConnectionKey);
                 if (_directServerPeer == null)
                 {
@@ -354,6 +504,8 @@ namespace SlimeRancherMP.Net
 
         public void Stop()
         {
+            bool wasHost = Role == NetworkRole.Host;
+            bool wasServerless = _serverlessP2PMode;
             Role = NetworkRole.Offline;
             if (_net != null)
             {
@@ -361,6 +513,26 @@ namespace SlimeRancherMP.Net
                 catch { }
                 _net = null;
             }
+            if (wasHost && wasServerless)
+            {
+                NatTraversalHelper.CleanupUpnpMappingAsync();
+            }
+            lock (_probeLock)
+            {
+                _p2pProbeInProgress = false;
+                _p2pProbeReady = false;
+                _probedBundle = null;
+            }
+            _pendingHostBundle = null;
+            _hostPunchTargets.Clear();
+            _clientRaceTargets.Clear();
+            _clientRacePeers.Clear();
+            _clientRacingP2P = false;
+            _serverlessP2PMode = false;
+            LocalP2PCode = "";
+            LocalP2PDiagnosis = "";
+            LocalP2PBundle = null;
+
             _directServerPeer = null;
             _relayPeer = null;
             _relayEndPoint = null;
@@ -477,12 +649,68 @@ namespace SlimeRancherMP.Net
         public void DrainEvents(List<TransportEvent> output)
         {
             output.Clear();
-            if (_net == null) return;
-
-            _net.PollEvents();
-            _net.NatPunchModule.PollEvents();
-
             float now = UnityEngine.Time.realtimeSinceStartup;
+
+            if (_p2pProbeInProgress)
+            {
+                P2PEndpointBundle readyBundle = null;
+                lock (_probeLock)
+                {
+                    if (_p2pProbeReady)
+                    {
+                        readyBundle = _probedBundle;
+                        _probedBundle = null;
+                        _p2pProbeReady = false;
+                        _p2pProbeInProgress = false;
+                    }
+                }
+                if (readyBundle != null)
+                {
+                    CompleteServerlessP2PProbe(readyBundle, now);
+                }
+            }
+
+            if (_net != null)
+            {
+                _net.PollEvents();
+                _net.NatPunchModule.PollEvents();
+
+                if (_serverlessP2PMode && Role == NetworkRole.Host && _hostPunchTargets.Count > 0 && now >= _nextPunchTickTime)
+                {
+                    _nextPunchTickTime = now + 0.25f;
+                    for (int i = _hostPunchTargets.Count - 1; i >= 0; i--)
+                    {
+                        if (now >= _hostPunchTargets[i].ExpiresAt)
+                        {
+                            _hostPunchTargets.RemoveAt(i);
+                            continue;
+                        }
+                        try { _net.SendUnconnectedMessage(PunchMagicBytes, _hostPunchTargets[i].EndPoint); } catch { }
+                    }
+                }
+
+                if (_serverlessP2PMode && Role == NetworkRole.Client && _clientRacingP2P)
+                {
+                    if (_directServerPeer != null && _directServerPeer.ConnectionState == ConnectionState.Connected)
+                    {
+                        _clientRacingP2P = false;
+                    }
+                    else if (now >= _clientRaceDeadline)
+                    {
+                        _clientRacingP2P = false;
+                        _events.Enqueue(new TransportEvent
+                        {
+                            Kind = TransportEvent.EventKind.ClientDisconnected,
+                            Message = "Tiempo agotado en P2P directo. Si ambos teneis CGNAT simetrico sin IPv6, usad Steam o Radmin VPN/Tailscale."
+                        });
+                    }
+                    else if (now >= _nextPunchTickTime)
+                    {
+                        _nextPunchTickTime = now + 0.45f;
+                        TickServerlessClientRace();
+                    }
+                }
+            }
 
             if (_onlineMode && _relayPeer != null && _relayPeer.ConnectionState == ConnectionState.Connected && now >= _nextHeartbeatTime)
             {
@@ -508,6 +736,120 @@ namespace SlimeRancherMP.Net
             while (_events.Count > 0)
             {
                 output.Add(_events.Dequeue());
+            }
+        }
+
+        private void CompleteServerlessP2PProbe(P2PEndpointBundle bundle, float now)
+        {
+            if (Role == NetworkRole.Offline) return;
+
+            LocalP2PBundle = bundle;
+            LocalP2PCode = bundle.EncodeCode();
+            LocalP2PDiagnosis = bundle.Diagnosis;
+
+            try
+            {
+                ConfigureNetManager();
+                int bindPort = bundle.LocalPort > 0 ? bundle.LocalPort : (Role == NetworkRole.Host ? 27015 : 0);
+                if (!StartNetSafe(bindPort))
+                {
+                    if (!StartNetSafe(0))
+                    {
+                        _events.Enqueue(new TransportEvent
+                        {
+                            Kind = Role == NetworkRole.Client ? TransportEvent.EventKind.ClientDisconnected : TransportEvent.EventKind.Error,
+                            Message = "No se pudo abrir el socket UDP local para P2P."
+                        });
+                        return;
+                    }
+                }
+
+                if (Role == NetworkRole.Host)
+                {
+                    _events.Enqueue(new TransportEvent
+                    {
+                        Kind = TransportEvent.EventKind.Error,
+                        Message = "Host P2P listo! " + bundle.Diagnosis
+                    });
+                }
+                else if (Role == NetworkRole.Client && _pendingHostBundle != null)
+                {
+                    _clientRaceTargets.Clear();
+                    _clientRacePeers.Clear();
+                    List<IPEndPoint> cands = _pendingHostBundle.BuildCandidateEndPoints();
+                    for (int i = 0; i < cands.Count; i++)
+                    {
+                        if (cands[i].AddressFamily == AddressFamily.InterNetworkV6 && !_net.IPv6Enabled) continue;
+                        _clientRaceTargets.Add(cands[i]);
+                    }
+
+                    if (_clientRaceTargets.Count == 0)
+                    {
+                        _events.Enqueue(new TransportEvent
+                        {
+                            Kind = TransportEvent.EventKind.ClientDisconnected,
+                            Message = "No hay direcciones compatibles (IPv4/IPv6) en el codigo del Host."
+                        });
+                        return;
+                    }
+
+                    _clientRacingP2P = true;
+                    _clientRaceDeadline = now + 35.0f;
+                    _nextPunchTickTime = now;
+                    TickServerlessClientRace();
+
+                    _events.Enqueue(new TransportEvent
+                    {
+                        Kind = TransportEvent.EventKind.Error,
+                        Message = "Conectando P2P (" + _clientRaceTargets.Count + " rutas)... Si el Host tiene CGNAT, pasale tu Codigo de Respuesta."
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _events.Enqueue(new TransportEvent
+                {
+                    Kind = Role == NetworkRole.Client ? TransportEvent.EventKind.ClientDisconnected : TransportEvent.EventKind.Error,
+                    Message = "Error iniciando P2P directo: " + ex.Message
+                });
+            }
+        }
+
+        private void TickServerlessClientRace()
+        {
+            if (_net == null || !_clientRacingP2P) return;
+
+            for (int i = _clientRacePeers.Count - 1; i >= 0; i--)
+            {
+                if (_clientRacePeers[i] == null || _clientRacePeers[i].ConnectionState == ConnectionState.Disconnected)
+                {
+                    _clientRacePeers.RemoveAt(i);
+                }
+            }
+
+            for (int i = 0; i < _clientRaceTargets.Count; i++)
+            {
+                IPEndPoint target = _clientRaceTargets[i];
+                try { _net.SendUnconnectedMessage(PunchMagicBytes, target); } catch { }
+
+                bool alreadyTrying = false;
+                for (int p = 0; p < _clientRacePeers.Count; p++)
+                {
+                    if (_clientRacePeers[p].EndPoint.Equals(target))
+                    {
+                        alreadyTrying = true;
+                        break;
+                    }
+                }
+                if (!alreadyTrying)
+                {
+                    try
+                    {
+                        NetPeer attempt = _net.Connect(target, RelayProtocol.GameConnectionKey);
+                        if (attempt != null) _clientRacePeers.Add(attempt);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -700,7 +1042,17 @@ namespace SlimeRancherMP.Net
                 }
                 _directServerPeer = peer;
                 _clientAwaitingPunch = false;
+                _clientRacingP2P = false;
                 _usingRelayFallback = false;
+                for (int i = 0; i < _clientRacePeers.Count; i++)
+                {
+                    NetPeer other = _clientRacePeers[i];
+                    if (other != null && other != peer && other.ConnectionState != ConnectionState.Disconnected)
+                    {
+                        try { _net.DisconnectPeer(other); } catch { }
+                    }
+                }
+                _clientRacePeers.Clear();
                 _events.Enqueue(new TransportEvent
                 {
                     Kind = TransportEvent.EventKind.ClientConnected

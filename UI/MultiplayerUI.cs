@@ -14,8 +14,8 @@ namespace SlimeRancherMP.UI
         private bool _showMenu = false;
         private bool _showQaTools = false;
         private bool _chatFocused = false;
-        private Rect _windowRect = new Rect(30, 80, 440, 640);
-        private Rect _qaWindowRect = new Rect(485, 80, 300, 340);
+        private Rect _windowRect = new Rect(30, 60, 470, 690);
+        private Rect _qaWindowRect = new Rect(515, 60, 300, 340);
         private Vector2 _chatScroll;
         private Vector2 _playersScroll;
 
@@ -26,12 +26,15 @@ namespace SlimeRancherMP.UI
         private string _cloudUrlInput = "http://127.0.0.1:27017";
         private string _roomCodeInput = "";
         private string _steamCodeInput = "";
+        private string _p2pHostCodeInput = "";
+        private string _p2pPunchCodeInput = "";
         private bool _steamFriendsOnly = false;
-        private int _connTab = 0; // 0 = Steam, 1 = Sala Online, 2 = UDP Directo, 3 = TCP LAN
+        private int _connTab = 0; // 0 = Steam, 1 = P2P Directo (Sin Server), 2 = Sala Online, 3 = TCP LAN
         private string _nameInput = "Beatrix";
         private string _chatInput = "";
         private bool _initializedInputs = false;
-        private static readonly string[] ConnTabLabels = new string[] { "Steam", "Sala Online", "UDP", "TCP LAN" };
+        private P2PEndpointBundle _localAdapterSnapshot;
+        private static readonly string[] ConnTabLabels = new string[] { "Steam", "P2P Directo", "Sala Online", "TCP LAN" };
 
         private void Update()
         {
@@ -53,12 +56,14 @@ namespace SlimeRancherMP.UI
                 }
                 else if (string.Equals(Plugin.Instance.TransportMode.Value, "UDP", StringComparison.OrdinalIgnoreCase))
                 {
-                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 1 : 2;
+                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 2 : 1;
                 }
                 else
                 {
-                    _connTab = SteamTransport.IsSteamAvailable() ? 0 : 2;
+                    _connTab = SteamTransport.IsSteamAvailable() ? 0 : 1;
                 }
+                _localAdapterSnapshot = new P2PEndpointBundle();
+                NatTraversalHelper.DetectLocalAdapters(_localAdapterSnapshot);
                 _nameInput = Plugin.Instance.EffectivePlayerName;
                 _initializedInputs = true;
             }
@@ -315,7 +320,110 @@ namespace SlimeRancherMP.UI
             }
             else if (_connTab == 1)
             {
-                // Online Room Code mode (LiteNetLib + NAT Punchthrough + Relay)
+                // Serverless P2P (STUN Hole Punching + IPv6 + UPnP) + Direct IP / Free Mesh VPN (Radmin/Tailscale/ZeroTier)
+                GUILayout.Label("<b>P2P Sin Servidor</b> (IPv6 / UPnP / STUN Hole Punching)");
+
+                if (_localAdapterSnapshot != null)
+                {
+                    if (!string.IsNullOrEmpty(_localAdapterSnapshot.VpnIPv4))
+                    {
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label("<color=#7CFFB2>" + _localAdapterSnapshot.VpnName + ":</color> <b>" + _localAdapterSnapshot.VpnIPv4 + "</b>");
+                        if (GUILayout.Button("Copiar IP", GUILayout.Width(76)))
+                        {
+                            GUIUtility.systemCopyBuffer = _localAdapterSnapshot.VpnIPv4;
+                            net.AddSystemChat("IP de " + _localAdapterSnapshot.VpnName + " copiada.");
+                        }
+                        if (!net.IsConnectedOrHosting && GUILayout.Button("Usar", GUILayout.Width(52)))
+                        {
+                            _ipInput = _localAdapterSnapshot.VpnIPv4;
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+                    else if (!string.IsNullOrEmpty(_localAdapterSnapshot.GlobalIPv6))
+                    {
+                        GUILayout.Label("<color=#7CFFB2>IPv6 global detectada</color> (salta CGNAT directo)");
+                    }
+                }
+
+                if (net.IsServerlessP2PSession)
+                {
+                    if (!string.IsNullOrEmpty(net.LocalP2PDiagnosis))
+                    {
+                        GUILayout.Label("<i>Red: " + net.LocalP2PDiagnosis + "</i>");
+                    }
+                    if (!string.IsNullOrEmpty(net.LocalP2PCode))
+                    {
+                        string codeLabel = net.Role == NetworkRole.Host ? "<b>Tu Codigo Host:</b>" : "<b>Tu Respuesta:</b>";
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label(codeLabel, GUILayout.Width(106));
+                        GUILayout.TextField(net.LocalP2PCode, 96);
+                        if (GUILayout.Button("Copiar", GUILayout.Width(60)))
+                        {
+                            GUIUtility.systemCopyBuffer = net.LocalP2PCode;
+                            net.AddSystemChat("Codigo P2P copiado al portapapeles.");
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+                    if (net.Role == NetworkRole.Host)
+                    {
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label("Resp. Cliente:", GUILayout.Width(90));
+                        _p2pPunchCodeInput = GUILayout.TextField(_p2pPunchCodeInput, 96);
+                        if (GUILayout.Button("Punch", GUILayout.Width(60)))
+                        {
+                            net.AddServerlessClientPunchCode(_p2pPunchCodeInput);
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+                }
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Codigo:", GUILayout.Width(52));
+                _p2pHostCodeInput = GUILayout.TextField(_p2pHostCodeInput, 96, GUILayout.Width(155));
+                GUI.enabled = !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear Host P2P", GUILayout.Height(25)))
+                {
+                    SaveConnDefaults(port, false);
+                    net.StartServerlessP2PHost(port);
+                }
+                if (GUILayout.Button("Unirse P2P", GUILayout.Height(25)))
+                {
+                    SaveConnDefaults(port, false);
+                    net.ConnectServerlessP2P(_p2pHostCodeInput);
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+
+                GUILayout.Space(4);
+                GUILayout.Label("<b>IP Directa / VPN Gratuita</b> (Radmin VPN, Tailscale, ZeroTier, LAN, IPv6)");
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("IP:", GUILayout.Width(24));
+                _ipInput = GUILayout.TextField(_ipInput, 64, GUILayout.Width(175));
+                GUILayout.Label("Puerto:", GUILayout.Width(48));
+                _portInput = GUILayout.TextField(_portInput, 6, GUILayout.Width(58));
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                GUI.enabled = !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear Host IP", GUILayout.Height(24)))
+                {
+                    SaveConnDefaults(port, false);
+                    net.SetPreferredBackend(TransportBackend.UdpLiteNetLib);
+                    net.StartHost(port);
+                }
+                if (GUILayout.Button("Unirse por IP", GUILayout.Height(24)))
+                {
+                    SaveConnDefaults(port, false);
+                    net.SetPreferredBackend(TransportBackend.UdpLiteNetLib);
+                    net.Connect(_ipInput.Trim(), port);
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+            }
+            else if (_connTab == 2)
+            {
+                // Online Room Code mode (LiteNetLib + NAT Punchthrough + RelayServer)
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Relay:", GUILayout.Width(42));
                 _relayHostInput = GUILayout.TextField(_relayHostInput, 64, GUILayout.Width(175));
@@ -350,7 +458,7 @@ namespace SlimeRancherMP.UI
             }
             else
             {
-                // Direct UDP or TCP LAN mode
+                // TCP LAN mode
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("IP:", GUILayout.Width(25));
                 _ipInput = GUILayout.TextField(_ipInput, 48, GUILayout.Width(165));
@@ -360,16 +468,16 @@ namespace SlimeRancherMP.UI
 
                 GUILayout.BeginHorizontal();
                 GUI.enabled = !net.IsConnectedOrHosting;
-                if (GUILayout.Button("Crear Host", GUILayout.Height(26)))
+                if (GUILayout.Button("Crear Host TCP", GUILayout.Height(26)))
                 {
-                    SaveConnDefaults(port, _connTab == 3);
-                    net.SetPreferredBackend(_connTab == 3 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    SaveConnDefaults(port, true);
+                    net.SetPreferredBackend(TransportBackend.TcpLan);
                     net.StartHost(port);
                 }
-                if (GUILayout.Button("Unirse (Cliente)", GUILayout.Height(26)))
+                if (GUILayout.Button("Unirse TCP", GUILayout.Height(26)))
                 {
-                    SaveConnDefaults(port, _connTab == 3);
-                    net.SetPreferredBackend(_connTab == 3 ? TransportBackend.TcpLan : TransportBackend.UdpLiteNetLib);
+                    SaveConnDefaults(port, true);
+                    net.SetPreferredBackend(TransportBackend.TcpLan);
                     net.Connect(_ipInput.Trim(), port);
                 }
                 GUI.enabled = true;

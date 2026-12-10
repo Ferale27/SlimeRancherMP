@@ -57,6 +57,9 @@ namespace SlimeRancherMP.Net
         public bool IsConnectedOrHosting { get { return _transport != null && _transport.Role != NetworkRole.Offline; } }
         public TransportBackend ActiveBackend { get; private set; }
         public bool IsSteamSession { get { return _transport == _steamTransport && IsConnectedOrHosting; } }
+        public bool IsServerlessP2PSession { get { return _transport == _udpTransport && _udpTransport.IsServerlessP2PMode && IsConnectedOrHosting; } }
+        public string LocalP2PCode { get { return _transport == _udpTransport ? (_udpTransport.LocalP2PCode ?? "") : ""; } }
+        public string LocalP2PDiagnosis { get { return _transport == _udpTransport ? (_udpTransport.LocalP2PDiagnosis ?? "") : ""; } }
         public bool CanOpenSteamInviteOverlay { get { return _transport == _steamTransport && IsConnectedOrHosting && _steamTransport.CurrentLobbyRawId != 0UL; } }
         public string ActiveRoomCode
         {
@@ -198,6 +201,63 @@ namespace SlimeRancherMP.Net
             StatusMessage = "Host " + modeLabel + " activo (" + meta.ShortWorldId + ") :" + port;
             AddSystemChat("Servidor " + modeLabel + " iniciado en puerto " + port + " [Mundo " + meta.ShortWorldId + "].");
             return true;
+        }
+
+        public bool StartServerlessP2PHost(int port)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.UdpLiteNetLib;
+            _transport = _udpTransport;
+            _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
+            _lastHostPort = port;
+
+            string err;
+            if (!_udpTransport.StartServerlessP2PHost(port, out err))
+            {
+                StatusMessage = "Error iniciando Host P2P: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            LocalPlayerId = 1;
+            _handshakeDone = true;
+            CurrentPingMs = 0;
+
+            WorldMetadata meta = PrepareHostSessionMetadata();
+            StatusMessage = "Analizando red P2P (" + meta.ShortWorldId + ")...";
+            AddSystemChat("Analizando red (UPnP / STUN / IPv6 / VPN) para crear codigo P2P sin servidor...");
+            return true;
+        }
+
+        public bool ConnectServerlessP2P(string hostCode)
+        {
+            Shutdown();
+            ActiveBackend = TransportBackend.UdpLiteNetLib;
+            _transport = _udpTransport;
+            _lastWasOnlineRoom = false;
+            _lastWasSteamLobby = false;
+
+            string err;
+            if (!_udpTransport.ConnectServerlessP2P(hostCode, out err))
+            {
+                StatusMessage = "Error P2P: " + err;
+                AddSystemChat(StatusMessage);
+                return false;
+            }
+
+            _handshakeDone = false;
+            StatusMessage = "Conectando P2P sin servidor...";
+            return true;
+        }
+
+        public bool AddServerlessClientPunchCode(string clientCode)
+        {
+            if (_transport != _udpTransport || Role != NetworkRole.Host) return false;
+            string msg;
+            bool ok = _udpTransport.AddServerlessClientPunchCode(clientCode, out msg);
+            if (!string.IsNullOrEmpty(msg)) AddSystemChat(msg);
+            return ok;
         }
 
         public bool StartOnlineHost(string relayHost, int relayPort)
@@ -583,6 +643,11 @@ namespace SlimeRancherMP.Net
                     else if (Role == NetworkRole.Host && ev.Message != null && ev.Message.StartsWith("Sala Steam creada"))
                     {
                         StatusMessage = "Host Steam | Codigo: " + ActiveRoomCode;
+                        AddSystemChat(ev.Message);
+                    }
+                    else if (Role == NetworkRole.Host && ev.Message != null && ev.Message.StartsWith("Host P2P listo"))
+                    {
+                        StatusMessage = "Host P2P | " + LocalP2PDiagnosis;
                         AddSystemChat(ev.Message);
                     }
                     else
