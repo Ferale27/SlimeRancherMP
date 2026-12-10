@@ -25,11 +25,14 @@ namespace SlimeRancherMP.Game.Sync
         private const byte OpSnapshot = 5;
         private const byte OpRequestSnapshot = 6;
         private const byte OpClientWaterDouse = 7;
+        private const byte OpStateBatch = 8;
 
         private const byte DestroyReasonExpired = 0;
         private const byte DestroyReasonWater = 1;
 
         private const int MaxSnapshotEntriesPerPacket = 120;
+        private const int MaxStateEntriesPerUdpBatch = 40;
+        private const float StateBatchIntervalSec = 0.066f; // ~15 Hz for moving/pushed glints
         private const float MaxClientFreeGlintAgeSec = 45f;
 
         // Cached reflection members for private GlintController internals
@@ -52,6 +55,10 @@ namespace SlimeRancherMP.Game.Sync
             public byte Phase;
             public GameObject Go;
             public GlintController Controller;
+            public Vector3 LastSentPos;
+            public Quaternion LastSentRot;
+            public bool NeedsFinalSettleSend;
+            public float LastMovedTime;
         }
 
         private sealed class ClientGlintRecord
@@ -60,6 +67,13 @@ namespace SlimeRancherMP.Game.Sync
             public long HostActorId;
             public byte Phase;
             public GameObject Go;
+            public Rigidbody Rb;
+            public bool SavedPhysicsDefaults;
+            public bool DefaultUseGravity;
+            public RigidbodyConstraints DefaultConstraints;
+            public Vector3 TargetPos;
+            public Quaternion TargetRot;
+            public bool HasTarget;
             public float PhaseTimestamp;
             public Recycler.RecycleEvent RecycleHandler;
         }
@@ -77,8 +91,10 @@ namespace SlimeRancherMP.Game.Sync
         private readonly Dictionary<int, ClientGlintRecord> _clientGlintsById = new Dictionary<int, ClientGlintRecord>();
         private readonly Dictionary<int, ClientGlintRecord> _clientGlintsByGoInstanceId = new Dictionary<int, ClientGlintRecord>();
 
-        // Scratch lists for allocation-free cleanup
+        // Scratch lists for allocation-free sync and cleanup
         private readonly List<int> _cleanupIds = new List<int>(32);
+        private readonly List<HostGlintRecord> _movedHostGlintsBuffer = new List<HostGlintRecord>(32);
+        private float _nextStateBatchTime;
         private float _nextCleanupTime;
 
         public bool IsAllowingClientGlintExplode { get { return _allowClientGlintExplode; } }
@@ -104,11 +120,13 @@ namespace SlimeRancherMP.Game.Sync
             _clientGlintsById.Clear();
             _clientGlintsByGoInstanceId.Clear();
             _cleanupIds.Clear();
+            _movedHostGlintsBuffer.Clear();
             _hostInChangePhaseDepth = 0;
             _hostInDestroyAllDepth = 0;
             _allowClientGlintExplode = false;
             _allowClientGlintWaterDestroy = false;
             _nextGlintId = 1;
+            _nextStateBatchTime = 0f;
             _nextCleanupTime = 0f;
         }
 
@@ -121,14 +139,29 @@ namespace SlimeRancherMP.Game.Sync
             _clientGlintsByGoInstanceId.Clear();
             _hostGlintsById.Clear();
             _hostGlintsByGoInstanceId.Clear();
+            _movedHostGlintsBuffer.Clear();
             _hostInChangePhaseDepth = 0;
             _hostInDestroyAllDepth = 0;
             _allowClientGlintExplode = false;
             _allowClientGlintWaterDestroy = false;
+            _nextStateBatchTime = 0f;
         }
 
         public void Tick(float now)
         {
+            if (SessionAuthority.IsClientMode)
+            {
+                TickClientGlints(Time.deltaTime);
+            }
+            else if (SessionAuthority.IsLocalAuthority)
+            {
+                if (now >= _nextStateBatchTime)
+                {
+                    _nextStateBatchTime = now + StateBatchIntervalSec;
+                    SendMovedHostGlintsBatch(now);
+                }
+            }
+
             if (now < _nextCleanupTime) return;
             _nextCleanupTime = now + 4.0f;
 
@@ -210,11 +243,14 @@ namespace SlimeRancherMP.Game.Sync
             rec.Phase = newPhase;
             rec.Go = newGo;
             rec.Controller = ctrl;
+            rec.LastSentPos = newGo.transform.position;
+            rec.LastSentRot = newGo.transform.rotation;
+            rec.NeedsFinalSettleSend = false;
             _hostGlintsByGoInstanceId[newGo.GetInstanceID()] = rec;
 
             if (!HasRemotePeers()) return;
 
-            BroadcastSpawnOrPhase(rec.GlintId, rec.HostActorId, rec.Phase, newGo.transform.position, newGo.transform.rotation, -1);
+            BroadcastSpawnOrPhase(rec.GlintId, rec.HostActorId, rec.Phase, rec.LastSentPos, rec.LastSentRot, -1);
         }
 
         public void OnHostExplode(GameObject glintGo)
@@ -445,10 +481,74 @@ namespace SlimeRancherMP.Game.Sync
                     rec.Phase = phase;
                     rec.Go = go;
                     rec.Controller = ctrl;
+                    rec.LastSentPos = go.transform.position;
+                    rec.LastSentRot = go.transform.rotation;
+                    rec.NeedsFinalSettleSend = false;
                     _hostGlintsById[rec.GlintId] = rec;
                     _hostGlintsByGoInstanceId[instId] = rec;
                 }
             }
+        }
+
+        private void SendMovedHostGlintsBatch(float now)
+        {
+            if (!IsActorSyncEnabled() || !HasRemotePeers() || _hostGlintsById.Count == 0) return;
+
+            NetworkManager net = NetworkManager.Instance;
+            if (net == null) return;
+
+            _movedHostGlintsBuffer.Clear();
+            foreach (KeyValuePair<int, HostGlintRecord> kv in _hostGlintsById)
+            {
+                HostGlintRecord rec = kv.Value;
+                if (rec == null || rec.Go == null || !rec.Go.activeInHierarchy) continue;
+
+                Transform tr = rec.Go.transform;
+                Vector3 pos = tr.position;
+                Quaternion rot = tr.rotation;
+                bool moved = (pos - rec.LastSentPos).sqrMagnitude > 0.0004f
+                    || Quaternion.Angle(rot, rec.LastSentRot) > 3f;
+
+                if (moved)
+                {
+                    rec.LastSentPos = pos;
+                    rec.LastSentRot = rot;
+                    rec.NeedsFinalSettleSend = true;
+                    rec.LastMovedTime = now;
+                    _movedHostGlintsBuffer.Add(rec);
+                }
+                else if (rec.NeedsFinalSettleSend && (now - rec.LastMovedTime) >= 0.15f)
+                {
+                    rec.LastSentPos = pos;
+                    rec.LastSentRot = rot;
+                    rec.NeedsFinalSettleSend = false;
+                    _movedHostGlintsBuffer.Add(rec);
+                }
+            }
+
+            if (_movedHostGlintsBuffer.Count == 0) return;
+
+            int idx = 0;
+            while (idx < _movedHostGlintsBuffer.Count)
+            {
+                int batchCount = Math.Min(MaxStateEntriesPerUdpBatch, _movedHostGlintsBuffer.Count - idx);
+                using (PacketWriter pw = PacketWriter.Rent())
+                {
+                    pw.WriteByte(OpStateBatch);
+                    pw.WriteString(SessionIdentity.LocalInstanceId);
+                    pw.WriteUInt16((ushort)batchCount);
+                    for (int i = 0; i < batchCount; i++)
+                    {
+                        HostGlintRecord rec = _movedHostGlintsBuffer[idx + i];
+                        pw.WriteInt32(rec.GlintId);
+                        pw.WriteVector3(rec.LastSentPos);
+                        pw.WriteCompressedQuaternion(rec.LastSentRot);
+                    }
+                    net.SendUnreliable(PacketType.GlintSync, pw.ToArray(), -1);
+                }
+                idx += batchCount;
+            }
+            _movedHostGlintsBuffer.Clear();
         }
 
         private void PruneStaleHostGlints()
@@ -622,12 +722,86 @@ namespace SlimeRancherMP.Game.Sync
             return ga.freeGlintPrefab;
         }
 
+        private static void LockClientGlintPhysics(ClientGlintRecord rec, GameObject go)
+        {
+            if (rec == null || go == null) return;
+            Rigidbody rb = go.GetComponent<Rigidbody>();
+            rec.Rb = rb;
+            if (rb != null)
+            {
+                if (!rec.SavedPhysicsDefaults)
+                {
+                    rec.DefaultUseGravity = rb.useGravity;
+                    rec.DefaultConstraints = rb.constraints;
+                    rec.SavedPhysicsDefaults = true;
+                }
+                if (!rb.isKinematic)
+                {
+                    rb.useGravity = false;
+                    rb.constraints = RigidbodyConstraints.FreezeAll;
+                    rb.velocity = Vector3.zero;
+                    rb.angularVelocity = Vector3.zero;
+                }
+            }
+        }
+
+        private static void RestoreClientGlintPhysics(ClientGlintRecord rec, GameObject go)
+        {
+            if (rec == null) return;
+            Rigidbody rb = rec.Rb != null ? rec.Rb : (go != null ? go.GetComponent<Rigidbody>() : null);
+            if (rb != null && rec.SavedPhysicsDefaults)
+            {
+                rb.useGravity = rec.DefaultUseGravity;
+                rb.constraints = rec.DefaultConstraints;
+            }
+            rec.Rb = null;
+            rec.SavedPhysicsDefaults = false;
+        }
+
+        private void TickClientGlints(float dt)
+        {
+            if (_clientGlintsById.Count == 0 || !IsActorSyncEnabled()) return;
+
+            float t = Mathf.Clamp01(dt * 18f);
+            foreach (KeyValuePair<int, ClientGlintRecord> kv in _clientGlintsById)
+            {
+                ClientGlintRecord rec = kv.Value;
+                if (rec == null || rec.Go == null || !rec.HasTarget || !rec.Go.activeInHierarchy) continue;
+
+                if (rec.Rb != null && !rec.Rb.isKinematic)
+                {
+                    if (rec.Rb.useGravity) rec.Rb.useGravity = false;
+                    if (rec.Rb.constraints != RigidbodyConstraints.FreezeAll) rec.Rb.constraints = RigidbodyConstraints.FreezeAll;
+                    rec.Rb.velocity = Vector3.zero;
+                    rec.Rb.angularVelocity = Vector3.zero;
+                }
+
+                Transform tr = rec.Go.transform;
+                float sqrDist = (tr.position - rec.TargetPos).sqrMagnitude;
+                if (sqrDist > 144f)
+                {
+                    tr.position = rec.TargetPos;
+                }
+                else if (sqrDist > 0.000001f)
+                {
+                    tr.position = Vector3.Lerp(tr.position, rec.TargetPos, t);
+                }
+
+                if (Quaternion.Angle(tr.rotation, rec.TargetRot) > 0.1f)
+                {
+                    tr.rotation = Quaternion.Slerp(tr.rotation, rec.TargetRot, t);
+                }
+            }
+        }
+
         private GameObject InstantiateClientGlint(GameObject prefab, Vector3 pos, Quaternion rot, ClientGlintRecord rec)
         {
             if (prefab == null || SceneContext.Instance == null) return null;
 
             GameObject go = SRBehaviour.InstantiatePooledDynamic(prefab, pos, rot);
             if (go == null) return null;
+
+            LockClientGlintPhysics(rec, go);
 
             Recycler recycler = go.GetComponent<Recycler>();
             if (recycler != null)
@@ -649,6 +823,7 @@ namespace SlimeRancherMP.Game.Sync
                     ClientGlintRecord cur;
                     if (_clientGlintsById.TryGetValue(capturedGlintId, out cur) && cur != null && cur.Go == recycledGo)
                     {
+                        RestoreClientGlintPhysics(cur, recycledGo);
                         cur.Go = null;
                         cur.RecycleHandler = null;
                         _clientGlintsById.Remove(capturedGlintId);
@@ -669,6 +844,7 @@ namespace SlimeRancherMP.Game.Sync
 
             if (go != null)
             {
+                RestoreClientGlintPhysics(rec, go);
                 _clientGlintsByGoInstanceId.Remove(go.GetInstanceID());
                 if (rec.RecycleHandler != null)
                 {
@@ -732,9 +908,12 @@ namespace SlimeRancherMP.Game.Sync
             ClientGlintRecord rec;
             if (_clientGlintsById.TryGetValue(glintId, out rec) && rec != null)
             {
-                // If already at the same phase and object exists, just snap transform
+                // If already at the same phase and object exists, just snap transform & target
                 if (rec.Phase == phase && rec.Go != null)
                 {
+                    rec.TargetPos = pos;
+                    rec.TargetRot = rot;
+                    rec.HasTarget = true;
                     rec.Go.transform.position = pos;
                     rec.Go.transform.rotation = rot;
                     return;
@@ -751,6 +930,9 @@ namespace SlimeRancherMP.Game.Sync
             rec.HostActorId = hostActorId;
             rec.Phase = phase;
             rec.PhaseTimestamp = Time.realtimeSinceStartup;
+            rec.TargetPos = pos;
+            rec.TargetRot = rot;
+            rec.HasTarget = true;
 
             GameObject go = InstantiateClientGlint(prefab, pos, rot, rec);
             if (go == null)
@@ -780,6 +962,7 @@ namespace SlimeRancherMP.Game.Sync
                 rec.Go = null;
                 if (go != null)
                 {
+                    RestoreClientGlintPhysics(rec, go);
                     _clientGlintsByGoInstanceId.Remove(go.GetInstanceID());
                     if (rec.RecycleHandler != null)
                     {
@@ -1023,6 +1206,31 @@ namespace SlimeRancherMP.Game.Sync
                         long hostActorId = pr.ReadInt64();
                         int glintId = pr.ReadInt32();
                         HandleClientWaterDouseOnHost(actors, hostActorId, glintId);
+                    }
+                    return true;
+
+                case OpStateBatch:
+                    if (SessionAuthority.IsClientMode && instId == SessionIdentity.LocalInstanceId)
+                    {
+                        int count = pr.ReadUInt16();
+                        for (int i = 0; i < count; i++)
+                        {
+                            int glintId = pr.ReadInt32();
+                            Vector3 pos = pr.ReadVector3();
+                            Quaternion rot = pr.ReadCompressedQuaternion();
+                            ClientGlintRecord rec;
+                            if (_clientGlintsById.TryGetValue(glintId, out rec) && rec != null)
+                            {
+                                rec.TargetPos = pos;
+                                rec.TargetRot = rot;
+                                rec.HasTarget = true;
+                                if (rec.Go != null && !rec.Go.activeInHierarchy)
+                                {
+                                    rec.Go.transform.position = pos;
+                                    rec.Go.transform.rotation = rot;
+                                }
+                            }
+                        }
                     }
                     return true;
             }
