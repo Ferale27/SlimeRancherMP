@@ -54,6 +54,16 @@ namespace SlimeRancherMP.Patches
             }
         }
 
+        [HarmonyPatch(typeof(TimeDirector), "Unpause", new Type[] { typeof(bool), typeof(bool) })]
+        [HarmonyPostfix]
+        private static void TimeDirector_Unpause_Postfix()
+        {
+            if (SessionAuthority.IsSessionActive && !Levels.isSpecial())
+            {
+                Time.timeScale = 1f;
+            }
+        }
+
         // --- Remote Save Loading & Save Protection on Client ---
 
         [HarmonyPatch(typeof(FileStorageProvider), "HasGameData")]
@@ -205,18 +215,18 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(PlayerState), "AddCurrency")]
         [HarmonyPostfix]
-        private static void PlayerState_AddCurrency_Postfix(PlayerState __instance)
+        private static void PlayerState_AddCurrency_Postfix(PlayerState __instance, int adjust)
         {
-            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
-            WorldSyncController.Instance.NotifyLocalCurrencyChanged(__instance.GetCurrency());
+            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null || adjust <= 0) return;
+            WorldSyncController.Instance.NotifyLocalCurrencyChanged(__instance.GetCurrency(), adjust);
         }
 
         [HarmonyPatch(typeof(PlayerState), "SpendCurrency")]
         [HarmonyPostfix]
-        private static void PlayerState_SpendCurrency_Postfix(PlayerState __instance)
+        private static void PlayerState_SpendCurrency_Postfix(PlayerState __instance, int adjust)
         {
-            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
-            WorldSyncController.Instance.NotifyLocalCurrencyChanged(__instance.GetCurrency());
+            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null || adjust <= 0) return;
+            WorldSyncController.Instance.NotifyLocalCurrencyChanged(__instance.GetCurrency(), -adjust);
         }
 
         // --- Block A: Keys, Doors, Gordos, TreasurePods, PuzzleSlots ---
@@ -226,7 +236,7 @@ namespace SlimeRancherMP.Patches
         private static void PlayerState_AddKey_Postfix()
         {
             if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
-            WorldSyncController.Instance.NotifyLocalKeysChanged();
+            WorldSyncController.Instance.NotifyLocalKeysChanged(1);
         }
 
         [HarmonyPatch(typeof(PlayerState), "SpendKey")]
@@ -234,7 +244,7 @@ namespace SlimeRancherMP.Patches
         private static void PlayerState_SpendKey_Postfix(bool __result)
         {
             if (!__result || WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
-            WorldSyncController.Instance.NotifyLocalKeysChanged();
+            WorldSyncController.Instance.NotifyLocalKeysChanged(-1);
         }
 
         [HarmonyPatch(typeof(AccessDoor), "CurrState", MethodType.Setter)]
@@ -508,7 +518,34 @@ namespace SlimeRancherMP.Patches
             }
         }
 
+        [HarmonyPatch(typeof(LandPlot), "DestroyAttached")]
+        [HarmonyPostfix]
+        private static void LandPlot_DestroyAttached_Postfix(LandPlot __instance)
+        {
+            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null || __instance == null) return;
+            if (__instance.typeId != LandPlot.Id.GARDEN) return;
+            LandPlotLocation loc = __instance.GetComponentInParent<LandPlotLocation>();
+            if (loc != null)
+            {
+                WorldSyncController.Instance.NotifyLocalCropPlanted(loc.id, Identifiable.Id.NONE, true);
+            }
+        }
+
         // --- Client Simulation Lock (Puppet Mode) ---
+
+        [HarmonyPatch(typeof(CellDirector), "Update")]
+        [HarmonyPrefix]
+        private static bool CellDirector_Update_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(CellDirector), "Despawn")]
+        [HarmonyPrefix]
+        private static bool CellDirector_Despawn_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
 
         [HarmonyPatch(typeof(DirectedActorSpawner), "CanSpawn")]
         [HarmonyPrefix]
@@ -520,6 +557,25 @@ namespace SlimeRancherMP.Patches
                 return false;
             }
             return true;
+        }
+
+        [HarmonyPatch(typeof(DirectedActorSpawner), "CanSpawnSomething")]
+        [HarmonyPrefix]
+        private static bool DirectedActorSpawner_CanSpawnSomething_Prefix(ref bool __result)
+        {
+            if (IsClientSyncingActors())
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPatch(typeof(SpawnerTrigger), "OnTriggerEnter")]
+        [HarmonyPrefix]
+        private static bool SpawnerTrigger_OnTriggerEnter_Prefix()
+        {
+            return !IsClientSyncingActors();
         }
 
         [HarmonyPatch(typeof(DirectedCrateSpawner), "Spawn")]
@@ -554,19 +610,31 @@ namespace SlimeRancherMP.Patches
 
         [HarmonyPatch(typeof(SlimeSubbehaviourPlexer), "RegistryFixedUpdate")]
         [HarmonyPrefix]
-        private static bool SlimeSubbehaviourPlexer_RegistryFixedUpdate_Prefix(SlimeSubbehaviourPlexer __instance)
+        private static bool SlimeSubbehaviourPlexer_RegistryFixedUpdate_Prefix()
         {
-            if (IsClientSyncingActors())
-            {
-                return false;
-            }
-            if (SessionAuthority.IsLocalAuthority
-                && WorldSyncController.Instance != null
-                && WorldSyncController.Instance.IsHostActorOwnedByClient(__instance.gameObject))
-            {
-                return false;
-            }
-            return true;
+            // Host-side client-owned slimes use native RegisterBehaviorBlocker() instead of per-FixedUpdate checks
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(SlimeEmotions), "RegistryUpdate")]
+        [HarmonyPrefix]
+        private static bool SlimeEmotions_RegistryUpdate_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(SlimeFaceAnimator), "RegistryUpdate")]
+        [HarmonyPrefix]
+        private static bool SlimeFaceAnimator_RegistryUpdate_Prefix()
+        {
+            return !IsClientSyncingActors();
+        }
+
+        [HarmonyPatch(typeof(SlimeFeral), "RegistryUpdate")]
+        [HarmonyPrefix]
+        private static bool SlimeFeral_RegistryUpdate_Prefix()
+        {
+            return !IsClientSyncingActors();
         }
 
         [HarmonyPatch(typeof(ChickenRandomMove), "RegistryUpdate")]
@@ -611,7 +679,48 @@ namespace SlimeRancherMP.Patches
             return !IsClientSyncingActors();
         }
 
-        // --- Actor Spawn / Destroy / Vacpack Expel Sync ---
+        // --- Event-driven Vacuumable Ownership & Vacpack Expel Sync ---
+
+        private static void NotifyPuppetVacuumChanged(Vacuumable vac)
+        {
+            if (!IsClientSyncingActors() || vac == null) return;
+            PuppetActor puppet = vac.GetComponent<PuppetActor>();
+            if (puppet != null && puppet.HostActorId > 0)
+            {
+                puppet.OnVacuumStateChanged();
+            }
+        }
+
+        [HarmonyPatch(typeof(Vacuumable), "capture")]
+        [HarmonyPostfix]
+        private static void Vacuumable_capture_Postfix(Vacuumable __instance)
+        {
+            NotifyPuppetVacuumChanged(__instance);
+        }
+
+        [HarmonyPatch(typeof(Vacuumable), "release")]
+        [HarmonyPostfix]
+        private static void Vacuumable_release_Postfix(Vacuumable __instance)
+        {
+            NotifyPuppetVacuumChanged(__instance);
+        }
+
+        [HarmonyPatch(typeof(Vacuumable), "SetHeld")]
+        [HarmonyPostfix]
+        private static void Vacuumable_SetHeld_Postfix(Vacuumable __instance)
+        {
+            NotifyPuppetVacuumChanged(__instance);
+        }
+
+        [HarmonyPatch(typeof(WeaponVacuum), "ExpelHeld")]
+        [HarmonyPostfix]
+        private static void WeaponVacuum_ExpelHeld_Postfix()
+        {
+            if (!WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
+            {
+                WorldSyncController.Instance.NotifyLocalVacExpelled();
+            }
+        }
 
         [HarmonyPatch(typeof(WeaponVacuum), "Expel", new Type[] { typeof(GameObject), typeof(bool) })]
         [HarmonyPrefix]

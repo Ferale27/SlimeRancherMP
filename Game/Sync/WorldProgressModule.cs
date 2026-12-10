@@ -45,7 +45,7 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
-        public void NotifyLocalKeysChanged()
+        public void NotifyLocalKeysChanged(int delta)
         {
             NetworkManager net = NetworkManager.Instance;
             if (net == null || !SessionAuthority.IsSessionActive || WorldSyncController.IsApplyingRemote) return;
@@ -54,9 +54,12 @@ namespace SlimeRancherMP.Game.Sync
             PlayerModel pm = SceneContext.Instance.GameModel.GetPlayerModel();
             if (pm == null) return;
 
+            bool sendAsDelta = SessionAuthority.IsClientMode && delta != 0;
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(pm.keys);
+                pw.WriteBool(sendAsDelta);
+                pw.WriteInt32(sendAsDelta ? delta : 0);
                 net.SendReliable(PacketType.KeysSync, pw.ToArray(), -1);
             }
         }
@@ -215,10 +218,39 @@ namespace SlimeRancherMP.Game.Sync
                     return true;
 
                 case PacketType.KeysSync:
-                    ApplyRemoteKeys(pr.ReadInt32());
-                    if (SessionAuthority.IsLocalAuthority)
                     {
-                        net.SendReliable(PacketType.KeysSync, rawPayload, senderPeerId);
+                        int keysTotal = pr.ReadInt32();
+                        bool isDelta = pr.HasBytes(5) && pr.ReadBool();
+                        int delta = isDelta ? pr.ReadInt32() : 0;
+
+                        if (SessionAuthority.IsLocalAuthority)
+                        {
+                            if (isDelta && delta != 0)
+                            {
+                                ApplyRemoteKeysDelta(delta);
+                            }
+                            else
+                            {
+                                ApplyRemoteKeys(keysTotal);
+                            }
+                            int authKeys = keysTotal;
+                            if (WorldSyncController.IsInWorld())
+                            {
+                                PlayerModel pm = SceneContext.Instance.GameModel.GetPlayerModel();
+                                if (pm != null) authKeys = pm.keys;
+                            }
+                            using (PacketWriter pw = PacketWriter.Rent())
+                            {
+                                pw.WriteInt32(authKeys);
+                                pw.WriteBool(false);
+                                pw.WriteInt32(0);
+                                net.SendReliable(PacketType.KeysSync, pw.ToArray(), -1);
+                            }
+                        }
+                        else if (!isDelta)
+                        {
+                            ApplyRemoteKeys(keysTotal);
+                        }
                     }
                     return true;
 
@@ -321,6 +353,23 @@ namespace SlimeRancherMP.Game.Sync
             if (force || Math.Abs(wm.worldTime - worldTime) > 60.0)
             {
                 wm.worldTime = worldTime;
+            }
+        }
+
+        private static void ApplyRemoteKeysDelta(int delta)
+        {
+            if (!WorldSyncController.IsInWorld() || delta == 0) return;
+            PlayerModel pm = SceneContext.Instance.GameModel.GetPlayerModel();
+            if (pm == null) return;
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                pm.SetKeys(Math.Max(0, pm.keys + delta));
+            }
+            finally
+            {
+                WorldSyncController.EndApplyingRemote();
             }
         }
 

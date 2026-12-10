@@ -392,8 +392,9 @@ namespace SlimeRancherMP.RelayServer
                 foreach (KeyValuePair<int, ClientSession> kv in hostRoom.ClientsById)
                 {
                     ClientSession cs = kv.Value;
+                    if (cs == null || cs.Peer == null) continue;
                     ClientsByPeerId.Remove(cs.Peer.Id);
-                    if (cs.Peer != null && cs.Peer.ConnectionState == ConnectionState.Connected)
+                    if (cs.Peer.ConnectionState == ConnectionState.Connected)
                     {
                         NetDataWriter w = new NetDataWriter();
                         w.Put(RelayProtocol.MsgRoomClosed);
@@ -438,8 +439,22 @@ namespace SlimeRancherMP.RelayServer
             if (stale == null) return;
             for (int i = 0; i < stale.Count; i++)
             {
-                RoomsByCode.Remove(stale[i].Code);
-                if (stale[i].HostPeer != null) RoomsByHostPeerId.Remove(stale[i].HostPeer.Id);
+                RoomState room = stale[i];
+                RoomsByCode.Remove(room.Code);
+                if (room.HostPeer != null) RoomsByHostPeerId.Remove(room.HostPeer.Id);
+                foreach (KeyValuePair<int, ClientSession> kv in room.ClientsById)
+                {
+                    ClientSession cs = kv.Value;
+                    if (cs == null || cs.Peer == null) continue;
+                    ClientsByPeerId.Remove(cs.Peer.Id);
+                    if (cs.Peer.ConnectionState == ConnectionState.Connected)
+                    {
+                        NetDataWriter w = new NetDataWriter();
+                        w.Put(RelayProtocol.MsgRoomClosed);
+                        cs.Peer.Send(w, DeliveryMethod.ReliableOrdered);
+                    }
+                }
+                room.ClientsById.Clear();
             }
         }
 

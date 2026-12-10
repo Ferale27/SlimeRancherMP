@@ -39,6 +39,9 @@ namespace SlimeRancherMP.Game.Sync
         private static readonly MethodInfo BreakOpenMethod = AccessTools.Method(typeof(BreakOnImpactBase), "BreakOpen");
         private static readonly FieldInfo ActorModelTransformField = AccessTools.Field(typeof(ActorModel), "transform");
         private static readonly FieldInfo IdentifiableModelField = AccessTools.Field(typeof(Identifiable), "model");
+        private static readonly FieldInfo RegionMemberHibernatingField = AccessTools.Field(typeof(RegionMember), "hibernating");
+        private static readonly FieldInfo SlimeFaceCurrStateField = AccessTools.Field(typeof(SlimeFaceAnimator), "currState");
+        private static readonly FieldInfo SlimeFaceStateExprField = AccessTools.Field(AccessTools.Inner(typeof(SlimeFaceAnimator), "State"), "facialExpression");
 
         private static long SafeGetActorId(Identifiable idComp)
         {
@@ -64,6 +67,14 @@ namespace SlimeRancherMP.Game.Sync
                 typeof(bool),
                 typeof(bool)
             });
+        private const int MaxActorsPerUdpBatch = 20;
+
+        private struct PlayerRegionPos
+        {
+            public Vector3 Pos;
+            public RegionRegistry.RegionSetId RegionSetId;
+        }
+
         private struct ActorDistPair
         {
             public ActorModel Model;
@@ -84,11 +95,17 @@ namespace SlimeRancherMP.Game.Sync
         {
             public int PeerId;
             public float LastHeartbeat;
+            public bool GravitySaved;
+            public bool HadGravity;
+            public bool BehaviorBlocked;
+            public SlimeSubbehaviourPlexer BlockedPlexer;
         }
 
         private readonly Dictionary<long, GameObject> _remoteActorsByHostId = new Dictionary<long, GameObject>();
         private readonly Dictionary<int, long> _instanceIdToHostId = new Dictionary<int, long>();
         private readonly Dictionary<long, float> _pendingDestroyIds = new Dictionary<long, float>();
+        private readonly HashSet<long> _deferredRemoteDestroys = new HashSet<long>();
+        private readonly List<PuppetActor> _clientPuppets = new List<PuppetActor>(256);
 
         private readonly Dictionary<long, GameObject> _hostActorsById = new Dictionary<long, GameObject>();
         private readonly Dictionary<long, SentState> _lastSentActorStates = new Dictionary<long, SentState>();
@@ -100,9 +117,11 @@ namespace SlimeRancherMP.Game.Sync
         private readonly List<ActorModel> _toSendBuffer = new List<ActorModel>(128);
         private readonly List<byte> _toSendResStates = new List<byte>(128);
         private readonly List<float> _toSendScales = new List<float>(128);
-        private readonly List<Vector3> _playerPosBuffer = new List<Vector3>(16);
+        private readonly List<PlayerRegionPos> _playerPosBuffer = new List<PlayerRegionPos>(16);
         private readonly List<int> _perPlayerSelectedCount = new List<int>(16);
         private readonly List<bool> _candidateSelectedFlags = new List<bool>(256);
+        private List<Region> _clientWakeRegionsBuffer = new List<Region>(8);
+        private readonly List<GameObject> _clearActorsScratch = new List<GameObject>(256);
 
         private float _nextActorBatchTime;
 
@@ -110,9 +129,31 @@ namespace SlimeRancherMP.Game.Sync
 
         public void Reset()
         {
+            // Restore native AI/gravity state on Host actors that were owned by remote clients
+            if (_actorOwners.Count > 0)
+            {
+                foreach (KeyValuePair<long, OwnerRecord> kv in _actorOwners)
+                {
+                    ReleaseHostOwnershipLocks(kv.Key, kv.Value);
+                }
+            }
+
+            // Restore physics defaults on any tracked client puppets
+            for (int i = 0; i < _clientPuppets.Count; i++)
+            {
+                PuppetActor p = _clientPuppets[i];
+                if (p != null)
+                {
+                    p.IsRegisteredInSyncLoop = false;
+                    p.RestorePhysicsDefaults();
+                }
+            }
+            _clientPuppets.Clear();
+
             _remoteActorsByHostId.Clear();
             _instanceIdToHostId.Clear();
             _pendingDestroyIds.Clear();
+            _deferredRemoteDestroys.Clear();
             _hostActorsById.Clear();
             _lastSentActorStates.Clear();
             _actorOwners.Clear();
@@ -124,10 +165,18 @@ namespace SlimeRancherMP.Game.Sync
             _playerPosBuffer.Clear();
             _perPlayerSelectedCount.Clear();
             _candidateSelectedFlags.Clear();
+            if (_clientWakeRegionsBuffer != null) _clientWakeRegionsBuffer.Clear();
+            _clearActorsScratch.Clear();
         }
 
         public void ClearClientActorsMap()
         {
+            for (int i = 0; i < _clientPuppets.Count; i++)
+            {
+                PuppetActor p = _clientPuppets[i];
+                if (p != null) p.IsRegisteredInSyncLoop = false;
+            }
+            _clientPuppets.Clear();
             _remoteActorsByHostId.Clear();
             _instanceIdToHostId.Clear();
         }
@@ -137,6 +186,7 @@ namespace SlimeRancherMP.Game.Sync
             if (SessionAuthority.IsClientMode)
             {
                 ExpirePendingDestroys(now);
+                TickClientPuppets(Time.deltaTime, now);
             }
 
             if (SessionAuthority.IsLocalAuthority)
@@ -151,10 +201,145 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        private void TickClientPuppets(float dt, float now)
+        {
+            if (_clientPuppets.Count == 0) return;
+            if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null && GameContext.Instance.AutoSaveDirector.IsLoadingGame())
+            {
+                return;
+            }
+
+            for (int i = _clientPuppets.Count - 1; i >= 0; i--)
+            {
+                PuppetActor p = _clientPuppets[i];
+                if (p == null)
+                {
+                    int last = _clientPuppets.Count - 1;
+                    _clientPuppets[i] = _clientPuppets[last];
+                    _clientPuppets.RemoveAt(last);
+                    continue;
+                }
+                if (!p.gameObject.activeInHierarchy || !p.enabled) continue;
+                p.TickPuppet(dt, now);
+            }
+        }
+
+        private static bool IsActorHibernated(GameObject go)
+        {
+            if (go == null) return true;
+            if (!go.activeInHierarchy) return true;
+            if (RegionMemberHibernatingField != null)
+            {
+                RegionMember rm = go.GetComponent<RegionMember>();
+                if (rm != null)
+                {
+                    object val = RegionMemberHibernatingField.GetValue(rm);
+                    if (val is bool && (bool)val) return true;
+                }
+            }
+            return false;
+        }
+
+        private void SyncClientPuppetRegionWake(GameObject go, RegionRegistry.RegionSetId regSet, Vector3 pos, Quaternion rot)
+        {
+            if (go == null) return;
+            bool inactive = !go.activeInHierarchy;
+            RegionMember rm = go.GetComponent<RegionMember>();
+            bool hibernating = false;
+            if (rm != null && RegionMemberHibernatingField != null)
+            {
+                object val = RegionMemberHibernatingField.GetValue(rm);
+                hibernating = (val is bool) && (bool)val;
+            }
+            if (!inactive && !hibernating) return;
+
+            go.transform.position = pos;
+            go.transform.rotation = rot;
+
+            RegionRegistry reg = SceneContext.Instance != null ? SceneContext.Instance.RegionRegistry : null;
+            if (reg == null || rm == null) return;
+
+            RegionRegistry.RegionSetId targetSet = SanitizeRegionSet(regSet);
+            if (!reg.IsCurrRegionSet(targetSet)) return;
+
+            if (_clientWakeRegionsBuffer == null) _clientWakeRegionsBuffer = new List<Region>(8);
+            _clientWakeRegionsBuffer.Clear();
+            reg.GetContaining(targetSet, ref _clientWakeRegionsBuffer, pos);
+            if (_clientWakeRegionsBuffer == null || _clientWakeRegionsBuffer.Count == 0) return;
+
+            bool shouldBeAwake = false;
+            bool shouldBeUnproxied = false;
+            for (int i = 0; i < _clientWakeRegionsBuffer.Count; i++)
+            {
+                Region r = _clientWakeRegionsBuffer[i];
+                if (r == null) continue;
+                if (!r.Proxied) shouldBeUnproxied = true;
+                if (!r.Hibernated) shouldBeAwake = true;
+            }
+
+            if (shouldBeUnproxied && !go.activeSelf)
+            {
+                go.SetActive(true);
+            }
+            if (shouldBeAwake || shouldBeUnproxied)
+            {
+                rm.UpdateRegionMembership(true);
+                PuppetActor puppet = go.GetComponent<PuppetActor>();
+                if (puppet != null && !puppet.enabled && !IsActorHibernated(go))
+                {
+                    puppet.enabled = true;
+                }
+            }
+        }
+
         public void IndexLoadedClientActors()
         {
-            _remoteActorsByHostId.Clear();
-            _instanceIdToHostId.Clear();
+            ClearClientActorsMap();
+
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            Dictionary<long, ActorModel> allActors = gm != null ? gm.AllActors() : null;
+            if (allActors != null && ActorModelTransformField != null)
+            {
+                _clearActorsScratch.Clear();
+                // Indexes even currently hibernated/inactive actors in O(N_models) with zero scene scans
+                foreach (KeyValuePair<long, ActorModel> kv in allActors)
+                {
+                    ActorModel am = kv.Value;
+                    if (am == null || am.actorId <= 0 || !WorldSyncController.IsSyncableIdent(am.ident)) continue;
+                    Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                    if (tr == null || tr.gameObject == null) continue;
+
+                    if (_deferredRemoteDestroys.Contains(am.actorId))
+                    {
+                        _clearActorsScratch.Add(tr.gameObject);
+                        continue;
+                    }
+                    AttachPuppetComponent(am.actorId, tr.gameObject, tr.position, tr.rotation);
+                }
+
+                if (_clearActorsScratch.Count > 0)
+                {
+                    WorldSyncController.BeginApplyingRemote();
+                    try
+                    {
+                        for (int i = 0; i < _clearActorsScratch.Count; i++)
+                        {
+                            GameObject staleGo = _clearActorsScratch[i];
+                            if (staleGo != null)
+                            {
+                                Destroyer.DestroyActor(staleGo, "SRMP.DeferredRemoteDestroy", true);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _clearActorsScratch.Clear();
+                        WorldSyncController.EndApplyingRemote();
+                    }
+                }
+                _deferredRemoteDestroys.Clear();
+                return;
+            }
 
             Identifiable[] all = UnityEngine.Object.FindObjectsOfType<Identifiable>();
             for (int i = 0; i < all.Length; i++)
@@ -166,43 +351,62 @@ namespace SlimeRancherMP.Game.Sync
                 long actorId = SafeGetActorId(idComp);
                 if (actorId > 0)
                 {
+                    if (_deferredRemoteDestroys.Contains(actorId))
+                    {
+                        WorldSyncController.DestroyTempClientObject(idComp.gameObject);
+                        continue;
+                    }
                     AttachPuppetComponent(actorId, idComp.gameObject, idComp.transform.position, idComp.transform.rotation);
                 }
             }
+            _deferredRemoteDestroys.Clear();
         }
 
         public void AttachPuppetComponent(long hostActorId, GameObject go, Vector3 pos, Quaternion rot)
         {
+            bool hibernated = IsActorHibernated(go);
+
             PuppetActor puppet = go.GetComponent<PuppetActor>();
             if (puppet == null) puppet = go.AddComponent<PuppetActor>();
             puppet.HostActorId = hostActorId;
             puppet.SetTarget(pos, rot);
-            puppet.SetLocalOwnership(false);
-
-            ResourceCycle rc = go.GetComponent<ResourceCycle>();
-            Vacuumable vac = go.GetComponent<Vacuumable>();
-            Rigidbody rb = go.GetComponent<Rigidbody>();
-            if (rc != null)
+            if (!hibernated)
             {
-                WorldSyncController.BeginApplyingRemote();
-                try
-                {
-                    PuppetActor.DetachResourceFromJoint(rc);
-                }
-                finally
-                {
-                    WorldSyncController.EndApplyingRemote();
-                }
-
-                if (PuppetActor.GetResourceState(rc) != ResourceCycle.State.UNRIPE)
-                {
-                    if (rb != null && rb.isKinematic) rb.isKinematic = false;
-                    if (vac != null && rc.vacuumableWhenRipe && !vac.enabled) vac.enabled = true;
-                }
+                puppet.SetLocalOwnership(false);
             }
-            if (vac != null && vac.isCaptive() && !PuppetActor.IsLocalPlayerVacJoint(vac.CaptiveToJoint()))
+            if (!puppet.IsRegisteredInSyncLoop)
             {
-                vac.release();
+                puppet.IsRegisteredInSyncLoop = true;
+                _clientPuppets.Add(puppet);
+            }
+
+            if (!hibernated)
+            {
+                ResourceCycle rc = go.GetComponent<ResourceCycle>();
+                Vacuumable vac = go.GetComponent<Vacuumable>();
+                Rigidbody rb = go.GetComponent<Rigidbody>();
+                if (rc != null)
+                {
+                    WorldSyncController.BeginApplyingRemote();
+                    try
+                    {
+                        PuppetActor.DetachResourceFromJoint(rc);
+                    }
+                    finally
+                    {
+                        WorldSyncController.EndApplyingRemote();
+                    }
+
+                    if (PuppetActor.GetResourceState(rc) != ResourceCycle.State.UNRIPE)
+                    {
+                        if (rb != null && rb.isKinematic) rb.isKinematic = false;
+                        if (vac != null && rc.vacuumableWhenRipe && !vac.enabled) vac.enabled = true;
+                    }
+                }
+                if (vac != null && vac.isCaptive() && !PuppetActor.IsLocalPlayerVacJoint(vac.CaptiveToJoint()))
+                {
+                    vac.release();
+                }
             }
 
             _remoteActorsByHostId[hostActorId] = go;
@@ -212,6 +416,15 @@ namespace SlimeRancherMP.Game.Sync
         public void RegisterOrDeduplicateClientActor(long actorId, Identifiable.Id ident, GameObject go)
         {
             if (go == null || actorId <= 0 || !WorldSyncController.IsSyncableIdent(ident)) return;
+
+            // When ActorSync is active on Client, every valid syncable actor must come from either
+            // save-load (IsLoadingGame) or an authoritative Host packet (IsApplyingRemote).
+            // Any other local instantiation (SpawnerTrigger, DirectedActorSpawner, etc.) is a client-only phantom.
+            if (Plugin.Instance != null && Plugin.Instance.SyncActors.Value)
+            {
+                WorldSyncController.DestroyTempClientObject(go);
+                return;
+            }
 
             GameObject existing;
             if (IsPendingDestroyOnClient(actorId) || (_remoteActorsByHostId.TryGetValue(actorId, out existing) && existing != null && existing != go))
@@ -260,13 +473,36 @@ namespace SlimeRancherMP.Game.Sync
             }
             for (int i = 0; i < _cleanupIds.Count; i++)
             {
-                _actorOwners.Remove(_cleanupIds[i]);
+                long actorId = _cleanupIds[i];
+                OwnerRecord rec;
+                if (_actorOwners.TryGetValue(actorId, out rec))
+                {
+                    ReleaseHostOwnershipLocks(actorId, rec);
+                    _actorOwners.Remove(actorId);
+                }
             }
         }
 
         public void RebuildHostActorCacheIfEmpty()
         {
             if (_hostActorsById.Count > 0) return;
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            Dictionary<long, ActorModel> allActors = gm != null ? gm.AllActors() : null;
+            if (allActors != null && ActorModelTransformField != null)
+            {
+                foreach (KeyValuePair<long, ActorModel> kv in allActors)
+                {
+                    ActorModel am = kv.Value;
+                    if (am == null || am.actorId <= 0) continue;
+                    Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                    if (tr != null && tr.gameObject != null)
+                    {
+                        _hostActorsById[am.actorId] = tr.gameObject;
+                    }
+                }
+                return;
+            }
+
             Identifiable[] all = UnityEngine.Object.FindObjectsOfType<Identifiable>();
             for (int i = 0; i < all.Length; i++)
             {
@@ -276,53 +512,83 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        private void EvaluateCandidateActor(ActorModel am, int playerCount, float maxDistSqr)
+        {
+            if (am == null || !WorldSyncController.IsSyncableIdent(am.ident)) return;
+
+            RegionRegistry.RegionSetId actorReg = am.currRegionSetId == RegionRegistry.RegionSetId.UNSET
+                ? RegionRegistry.RegionSetId.HOME
+                : am.currRegionSetId;
+            Vector3 actorPos = am.GetPos();
+            float minD2 = float.MaxValue;
+            int bestPlayerIdx = -1;
+            for (int i = 0; i < playerCount; i++)
+            {
+                if (_playerPosBuffer[i].RegionSetId != actorReg) continue;
+                float d2 = (actorPos - _playerPosBuffer[i].Pos).sqrMagnitude;
+                if (d2 < minD2)
+                {
+                    minD2 = d2;
+                    bestPlayerIdx = i;
+                }
+            }
+
+            if (bestPlayerIdx >= 0 && minD2 <= maxDistSqr)
+            {
+                _candidatesBuffer.Add(new ActorDistPair { Model = am, DistSqr = minD2, PlayerIdx = bestPlayerIdx });
+            }
+        }
+
         public void FillSortedNearbyActors(NetworkManager net, string instanceId, float maxDistSqr, int maxCount, List<ActorModel> outActors)
         {
             outActors.Clear();
             _candidatesBuffer.Clear();
             _playerPosBuffer.Clear();
 
-            Dictionary<long, ActorModel> allActors = SceneContext.Instance.GameModel.AllActors();
-            if (allActors == null || allActors.Count == 0) return;
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            if (gm == null) return;
 
             string normInst = SessionIdentity.NormalizeInstanceId(instanceId);
             if (SessionIdentity.LocalInstanceId == normInst && SceneContext.Instance.Player != null)
             {
-                _playerPosBuffer.Add(SceneContext.Instance.Player.transform.position);
+                RegionRegistry.RegionSetId localReg = SceneContext.Instance.RegionRegistry != null
+                    ? SanitizeRegionSet(SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId())
+                    : RegionRegistry.RegionSetId.HOME;
+                _playerPosBuffer.Add(new PlayerRegionPos
+                {
+                    Pos = SceneContext.Instance.Player.transform.position,
+                    RegionSetId = localReg
+                });
             }
 
             foreach (RemotePlayerInfo rp in net.RemotePlayers)
             {
                 if (SessionIdentity.NormalizeInstanceId(rp.InstanceId) == normInst)
                 {
-                    _playerPosBuffer.Add(rp.Position);
+                    RegionRegistry.RegionSetId rpReg = (RegionRegistry.RegionSetId)rp.RegionSetId;
+                    if (!Enum.IsDefined(typeof(RegionRegistry.RegionSetId), rpReg) || rpReg == RegionRegistry.RegionSetId.UNSET)
+                    {
+                        rpReg = RegionRegistry.RegionSetId.HOME;
+                    }
+                    _playerPosBuffer.Add(new PlayerRegionPos
+                    {
+                        Pos = rp.Position,
+                        RegionSetId = rpReg
+                    });
                 }
             }
 
             int playerCount = _playerPosBuffer.Count;
             if (playerCount == 0) return;
 
+            // Scan GameModel.AllActors() directly (~500-1500 models, <0.05ms, zero GC)
+            // so airborne, corral-edge, freshly-spawned, and modded slimes outside Region.bounds are never missed.
+            Dictionary<long, ActorModel> allActors = gm.AllActors();
+            if (allActors == null || allActors.Count == 0) return;
+
             foreach (ActorModel am in allActors.Values)
             {
-                if (am == null || !WorldSyncController.IsSyncableIdent(am.ident)) continue;
-
-                Vector3 actorPos = am.GetPos();
-                float minD2 = float.MaxValue;
-                int bestPlayerIdx = 0;
-                for (int i = 0; i < playerCount; i++)
-                {
-                    float d2 = (actorPos - _playerPosBuffer[i]).sqrMagnitude;
-                    if (d2 < minD2)
-                    {
-                        minD2 = d2;
-                        bestPlayerIdx = i;
-                    }
-                }
-
-                if (minD2 <= maxDistSqr)
-                {
-                    _candidatesBuffer.Add(new ActorDistPair { Model = am, DistSqr = minD2, PlayerIdx = bestPlayerIdx });
-                }
+                EvaluateCandidateActor(am, playerCount, maxDistSqr);
             }
 
             _candidatesBuffer.Sort(delegate (ActorDistPair a, ActorDistPair b)
@@ -395,6 +661,48 @@ namespace SlimeRancherMP.Game.Sync
             return null;
         }
 
+        private static byte EncodeSlimeVisualState(SlimeModel sm, Transform tr)
+        {
+            SlimeFace.SlimeExpression expr = SlimeFace.SlimeExpression.Happy;
+            bool gotLiveExpr = false;
+
+            if (tr != null && SlimeFaceCurrStateField != null && SlimeFaceStateExprField != null)
+            {
+                SlimeFaceAnimator sfa = tr.GetComponent<SlimeFaceAnimator>();
+                if (sfa != null)
+                {
+                    object stateObj = SlimeFaceCurrStateField.GetValue(sfa);
+                    if (stateObj != null)
+                    {
+                        object exprObj = SlimeFaceStateExprField.GetValue(stateObj);
+                        if (exprObj is SlimeFace.SlimeExpression)
+                        {
+                            expr = (SlimeFace.SlimeExpression)exprObj;
+                            gotLiveExpr = true;
+                        }
+                    }
+                }
+            }
+
+            bool isFeral = sm != null && sm.isFeral;
+            bool isGlitch = sm != null && sm.isGlitch;
+
+            if (!gotLiveExpr && sm != null)
+            {
+                if (isFeral) expr = SlimeFace.SlimeExpression.Feral;
+                else if (isGlitch) expr = SlimeFace.SlimeExpression.Glitch;
+                else if (sm.emotionAgitation != null && sm.emotionAgitation.currVal >= 0.5f) expr = SlimeFace.SlimeExpression.Angry;
+                else if (sm.emotionFear != null && sm.emotionFear.currVal >= 0.5f) expr = SlimeFace.SlimeExpression.Scared;
+                else if (sm.emotionHunger != null && sm.emotionHunger.currVal >= 0.66f) expr = SlimeFace.SlimeExpression.Starving;
+                else if (sm.emotionHunger != null && sm.emotionHunger.currVal >= 0.33f) expr = SlimeFace.SlimeExpression.Hungry;
+            }
+
+            // Bit 7 (0x80) marks Slime visual state; bits 0..4 = SlimeExpression (0..20); bit 5 = Feral; bit 6 = Glitch
+            int packed = 0x80 | (((int)expr) & 0x1F) | (isFeral ? 0x20 : 0) | (isGlitch ? 0x40 : 0);
+            if (packed == 255) packed = 0x80 | ((int)SlimeFace.SlimeExpression.Happy & 0x1F);
+            return (byte)packed;
+        }
+
         private void GetHostActorResourceState(ActorModel am, Transform tr, out float scale, out byte resState)
         {
             scale = (tr != null) ? tr.localScale.x : 1f;
@@ -403,13 +711,27 @@ namespace SlimeRancherMP.Game.Sync
             if (pm != null)
             {
                 resState = (byte)pm.state;
+                return;
             }
-            else if (tr != null)
+
+            SlimeModel sm = am as SlimeModel;
+            if (sm != null)
+            {
+                resState = EncodeSlimeVisualState(sm, tr);
+                return;
+            }
+
+            if (tr != null)
             {
                 ResourceCycle rc = tr.GetComponent<ResourceCycle>();
                 if (rc != null)
                 {
                     resState = (byte)PuppetActor.GetResourceState(rc);
+                    return;
+                }
+                if (tr.GetComponent<SlimeFaceAnimator>() != null)
+                {
+                    resState = EncodeSlimeVisualState(null, tr);
                 }
             }
         }
@@ -426,7 +748,6 @@ namespace SlimeRancherMP.Game.Sync
             for (int i = 0; i < _toSendBuffer.Count; i++)
             {
                 ActorModel am = _toSendBuffer[i];
-                if (_actorOwners.ContainsKey(am.actorId)) continue;
 
                 Vector3 pos = am.GetPos();
                 Quaternion rot = am.GetRot();
@@ -463,22 +784,28 @@ namespace SlimeRancherMP.Game.Sync
 
             if (sendCount == 0) return;
 
-            using (PacketWriter pw = PacketWriter.Rent())
+            // Split into MTU-safe sub-batches (~20 actors ~= 1 KB) so LiteNetLib keeps them truly Unreliable
+            for (int start = 0; start < sendCount; start += MaxActorsPerUdpBatch)
             {
-                pw.WriteString(instanceId);
-                pw.WriteInt32(sendCount);
-                for (int i = 0; i < sendCount; i++)
+                int batchCount = Math.Min(MaxActorsPerUdpBatch, sendCount - start);
+                using (PacketWriter pw = PacketWriter.Rent())
                 {
-                    ActorModel am = _toSendBuffer[i];
-                    pw.WriteInt64(am.actorId);
-                    pw.WriteInt32((int)am.ident);
-                    pw.WriteInt32((int)am.currRegionSetId);
-                    pw.WriteVector3(am.GetPos());
-                    pw.WriteQuaternion(am.GetRot());
-                    pw.WriteSingle(_toSendScales[i]);
-                    pw.WriteByte(_toSendResStates[i]);
+                    pw.WriteString(instanceId);
+                    pw.WriteInt32(batchCount);
+                    for (int i = 0; i < batchCount; i++)
+                    {
+                        int idx = start + i;
+                        ActorModel am = _toSendBuffer[idx];
+                        pw.WriteInt64(am.actorId);
+                        pw.WriteInt32((int)am.ident);
+                        pw.WriteInt32((int)am.currRegionSetId);
+                        pw.WriteVector3(am.GetPos());
+                        pw.WriteQuaternion(am.GetRot());
+                        pw.WriteSingle(_toSendScales[idx]);
+                        pw.WriteByte(_toSendResStates[idx]);
+                    }
+                    net.SendUnreliable(PacketType.ActorStateBatch, pw.ToArray(), -1);
                 }
-                net.SendUnreliable(PacketType.ActorStateBatch, pw.ToArray(), -1);
             }
         }
 
@@ -590,9 +917,14 @@ namespace SlimeRancherMP.Game.Sync
             {
                 long actorId = Identifiable.GetActorId(actorObj);
                 if (actorId <= 0) return;
+                OwnerRecord rec;
+                if (_actorOwners.TryGetValue(actorId, out rec))
+                {
+                    ReleaseHostOwnershipLocks(actorId, rec);
+                    _actorOwners.Remove(actorId);
+                }
                 _hostActorsById.Remove(actorId);
                 _lastSentActorStates.Remove(actorId);
-                _actorOwners.Remove(actorId);
 
                 using (PacketWriter pw = PacketWriter.Rent())
                 {
@@ -692,8 +1024,17 @@ namespace SlimeRancherMP.Game.Sync
                     if (SessionAuthority.IsLocalAuthority)
                     {
                         long actorId = pr.ReadInt64();
-                        _actorOwners[actorId] = new OwnerRecord { PeerId = senderPeerId, LastHeartbeat = Time.realtimeSinceStartup };
-                        DetachHostTreeJoint(FindHostActorById(actorId));
+                        OwnerRecord rec;
+                        if (!_actorOwners.TryGetValue(actorId, out rec))
+                        {
+                            rec = new OwnerRecord();
+                            _actorOwners[actorId] = rec;
+                        }
+                        rec.PeerId = senderPeerId;
+                        rec.LastHeartbeat = Time.realtimeSinceStartup;
+                        GameObject claimedGo = FindHostActorById(actorId);
+                        DetachHostTreeJoint(claimedGo);
+                        ApplyHostOwnershipLocks(claimedGo, rec);
                     }
                     return true;
 
@@ -724,23 +1065,50 @@ namespace SlimeRancherMP.Game.Sync
         public void ClearLocalSyncableActors()
         {
             if (!WorldSyncController.IsInWorld()) return;
-            _remoteActorsByHostId.Clear();
-            _instanceIdToHostId.Clear();
+            ClearClientActorsMap();
 
-            Identifiable[] allIdents = UnityEngine.Object.FindObjectsOfType<Identifiable>();
-            WorldSyncController.BeginApplyingRemote();
-            try
+            _clearActorsScratch.Clear();
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            Dictionary<long, ActorModel> allActors = gm != null ? gm.AllActors() : null;
+            if (allActors != null && ActorModelTransformField != null)
             {
+                foreach (ActorModel am in allActors.Values)
+                {
+                    if (am == null || !WorldSyncController.IsSyncableIdent(am.ident)) continue;
+                    Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                    if (tr != null && tr.gameObject != null)
+                    {
+                        _clearActorsScratch.Add(tr.gameObject);
+                    }
+                }
+            }
+            else
+            {
+                Identifiable[] allIdents = UnityEngine.Object.FindObjectsOfType<Identifiable>();
                 for (int i = 0; i < allIdents.Length; i++)
                 {
                     Identifiable idComp = allIdents[i];
                     if (idComp == null || idComp.gameObject == null) continue;
                     if (!WorldSyncController.IsSyncableIdent(idComp.id)) continue;
-                    Destroyer.DestroyActor(idComp.gameObject, "SRMP.ClientSnapshotClear", true);
+                    _clearActorsScratch.Add(idComp.gameObject);
+                }
+            }
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                for (int i = 0; i < _clearActorsScratch.Count; i++)
+                {
+                    GameObject go = _clearActorsScratch[i];
+                    if (go != null)
+                    {
+                        Destroyer.DestroyActor(go, "SRMP.ClientSnapshotClear", true);
+                    }
                 }
             }
             finally
             {
+                _clearActorsScratch.Clear();
                 WorldSyncController.EndApplyingRemote();
             }
         }
@@ -828,6 +1196,7 @@ namespace SlimeRancherMP.Game.Sync
                 GameObject go = EnsurePuppetActor(hostActorId, ident, reg, pos, rot);
                 if (go != null)
                 {
+                    SyncClientPuppetRegionWake(go, reg, pos, rot);
                     PuppetActor puppet = go.GetComponent<PuppetActor>();
                     if (puppet != null)
                     {
@@ -856,22 +1225,45 @@ namespace SlimeRancherMP.Game.Sync
 
         private void DestroyRemoteActor(long hostActorId)
         {
+            if (hostActorId <= 0) return;
+            // Short tombstone so stale in-flight UDP ActorStateBatch packets cannot resurrect a freshly destroyed actor
+            _pendingDestroyIds[hostActorId] = Time.realtimeSinceStartup + 4.0f;
+
             GameObject go;
-            if (_remoteActorsByHostId.TryGetValue(hostActorId, out go))
+            if (!_remoteActorsByHostId.TryGetValue(hostActorId, out go) || go == null)
             {
-                _remoteActorsByHostId.Remove(hostActorId);
-                if (go != null)
+                bool worldReady = WorldSyncController.Instance != null && WorldSyncController.Instance.IsClientWorldReady;
+                if (!worldReady)
                 {
-                    _instanceIdToHostId.Remove(go.GetInstanceID());
-                    WorldSyncController.BeginApplyingRemote();
-                    try
+                    _deferredRemoteDestroys.Add(hostActorId);
+                    return;
+                }
+
+                // Fallback O(1) lookup via GameModel in case the actor wasn't indexed yet
+                GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+                if (gm != null && ActorModelTransformField != null)
+                {
+                    ActorModel am = gm.GetActorModel(hostActorId);
+                    if (am != null)
                     {
-                        Destroyer.DestroyActor(go, "SRMP.RemoteDestroy", true);
+                        Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                        if (tr != null) go = tr.gameObject;
                     }
-                    finally
-                    {
-                        WorldSyncController.EndApplyingRemote();
-                    }
+                }
+            }
+
+            _remoteActorsByHostId.Remove(hostActorId);
+            if (go != null)
+            {
+                _instanceIdToHostId.Remove(go.GetInstanceID());
+                WorldSyncController.BeginApplyingRemote();
+                try
+                {
+                    Destroyer.DestroyActor(go, "SRMP.RemoteDestroy", true);
+                }
+                finally
+                {
+                    WorldSyncController.EndApplyingRemote();
                 }
             }
         }
@@ -962,6 +1354,58 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
+        private static void ApplyHostOwnershipLocks(GameObject go, OwnerRecord rec)
+        {
+            if (go == null || rec == null) return;
+            Rigidbody rb = go.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                if (!rec.GravitySaved)
+                {
+                    rec.HadGravity = rb.useGravity;
+                    rec.GravitySaved = true;
+                }
+                rb.useGravity = false;
+            }
+            if (!rec.BehaviorBlocked)
+            {
+                SlimeSubbehaviourPlexer plexer = go.GetComponent<SlimeSubbehaviourPlexer>();
+                if (plexer != null)
+                {
+                    plexer.RegisterBehaviorBlocker();
+                    rec.BlockedPlexer = plexer;
+                    rec.BehaviorBlocked = true;
+                }
+            }
+        }
+
+        private void ReleaseHostOwnershipLocks(long hostActorId, OwnerRecord rec)
+        {
+            if (rec == null) return;
+            if (rec.BehaviorBlocked)
+            {
+                if (rec.BlockedPlexer != null)
+                {
+                    rec.BlockedPlexer.UnregisterBehaviorBlocker();
+                }
+                rec.BlockedPlexer = null;
+                rec.BehaviorBlocked = false;
+            }
+            if (rec.GravitySaved)
+            {
+                GameObject go = FindHostActorById(hostActorId);
+                if (go != null)
+                {
+                    Rigidbody rb = go.GetComponent<Rigidbody>();
+                    if (rb != null)
+                    {
+                        rb.useGravity = rec.HadGravity;
+                    }
+                }
+                rec.GravitySaved = false;
+            }
+        }
+
         private void ApplyOwnedActorUpdateOnHost(int senderPeerId, long hostActorId, Vector3 pos, Quaternion rot)
         {
             OwnerRecord rec;
@@ -980,6 +1424,7 @@ namespace SlimeRancherMP.Game.Sync
             if (go != null)
             {
                 DetachHostTreeJoint(go);
+                ApplyHostOwnershipLocks(go, rec);
                 go.transform.position = pos;
                 go.transform.rotation = rot;
                 Rigidbody rb = go.GetComponent<Rigidbody>();
@@ -996,6 +1441,7 @@ namespace SlimeRancherMP.Game.Sync
             OwnerRecord rec;
             if (_actorOwners.TryGetValue(hostActorId, out rec) && rec.PeerId == senderPeerId)
             {
+                ReleaseHostOwnershipLocks(hostActorId, rec);
                 _actorOwners.Remove(hostActorId);
             }
             GameObject go = FindHostActorById(hostActorId);
@@ -1018,18 +1464,27 @@ namespace SlimeRancherMP.Game.Sync
             {
                 return go;
             }
+
+            // O(1) direct lookup via GameModel (works even for hibernated/inactive actors)
+            GameModel gm = SceneContext.Instance != null ? SceneContext.Instance.GameModel : null;
+            if (gm != null && ActorModelTransformField != null)
+            {
+                ActorModel am = gm.GetActorModel(hostActorId);
+                if (am != null)
+                {
+                    Transform tr = ActorModelTransformField.GetValue(am) as Transform;
+                    if (tr != null && tr.gameObject != null)
+                    {
+                        _hostActorsById[hostActorId] = tr.gameObject;
+                        return tr.gameObject;
+                    }
+                }
+            }
+
             RebuildHostActorCacheIfEmpty();
             if (_hostActorsById.TryGetValue(hostActorId, out go) && go != null)
             {
                 return go;
-            }
-            Identifiable[] all = UnityEngine.Object.FindObjectsOfType<Identifiable>();
-            for (int i = 0; i < all.Length; i++)
-            {
-                if (all[i] == null || all[i].gameObject == null) continue;
-                long id = SafeGetActorId(all[i]);
-                if (id > 0) _hostActorsById[id] = all[i].gameObject;
-                if (id == hostActorId) return all[i].gameObject;
             }
             return null;
         }
@@ -1072,7 +1527,13 @@ namespace SlimeRancherMP.Game.Sync
             }
             for (int i = 0; i < _cleanupIds.Count; i++)
             {
-                _actorOwners.Remove(_cleanupIds[i]);
+                long actorId = _cleanupIds[i];
+                OwnerRecord rec;
+                if (_actorOwners.TryGetValue(actorId, out rec))
+                {
+                    ReleaseHostOwnershipLocks(actorId, rec);
+                    _actorOwners.Remove(actorId);
+                }
             }
         }
 

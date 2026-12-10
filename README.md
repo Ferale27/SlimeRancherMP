@@ -1,8 +1,8 @@
-# SlimeRancherMP (v0.3.0)
+# SlimeRancherMP (v0.3.2)
 
-Mod cooperativo **desacoplado de Steam** con arquitectura preparada para migración de host, guardado compartido y ranchos instanciados para **Slime Rancher 1** usando **BepInEx 5.4** y **HarmonyX**.
+Mod cooperativo **desacoplado de Steam** con arquitectura preparada para migración de host, guardado compartido y ranchos instanciados para **Slime Rancher 1** usando **BepInEx 5.4**, **HarmonyX** y **LiteNetLib (UDP)**.
 
-La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cada jugador/mundo cuenta con identificadores persistentes (`PlayerUUID`, `WorldUUID`, `InstanceId`). El **Cliente** carga la partida en memoria sin tocar sus archivos locales y conserva su inventario/mejoras personales por `PlayerUUID`.
+La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cada jugador/mundo cuenta con identificadores persistentes (`PlayerUUID`, `WorldUUID`, `InstanceId`). El **Cliente** carga la partida en memoria sin tocar sus archivos locales y conserva su inventario/mejoras personales por `PlayerUUID` (persistidos en sidecar `.srmp`).
 
 ---
 
@@ -21,40 +21,44 @@ La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cad
 Desde PowerShell en la carpeta del proyecto (`C:\Users\Ferale\Documents\SlimeRancherMP`):
 
 ```powershell
+# Compilar mod (embebe LiteNetLib.dll y despliega a BepInEx)
 powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+# (Opcional) Compilar servidor autohospedable de salas online / NAT / Relay
+powershell -ExecutionPolicy Bypass -File .\RelayServer\build-relay.ps1
+
+# (Desarrollo) Lanzar Host + Cliente lado a lado con autoconexion
+powershell -ExecutionPolicy Bypass -File .\dev-launch.ps1 -Build
 ```
 
-Esto compila `SlimeRancherMP.dll` y lo copia automáticamente a:
-`C:\Program Files (x86)\Steam\steamapps\common\Slime Rancher\BepInEx\plugins\SlimeRancherMP.dll`
-
-*(Asegúrate de cerrar todas las ventanas de `SlimeRancher.exe` antes de compilar para que el archivo DLL no esté bloqueado).*
+*(Asegúrate de cerrar todas las ventanas de `SlimeRancher.exe` antes de compilar si no usas ScriptEngine F6).*
 
 ---
 
-## Uso en el juego
+## Modos de conexión (`F10`)
 
-1. Abre **Slime Rancher** en dos ventanas (el mod activa `Application.runInBackground = true` para que ninguna ventana se pause al perder el foco) o en dos PCs por LAN / Radmin VPN / ZeroTier.
-2. En el **Host**: carga tu partida (o entra al mundo) y pulsa **`F10`** -> **Crear Host** (puerto por defecto `27015`).
-3. En el **Cliente**: desde el **Menú Principal** (sin necesidad de cargar partida previa), pulsa **`F10`**, introduce la IP del Host (`127.0.0.1` en local) y pulsa **Unirse (Cliente)**.
-4. El Cliente recibirá automáticamente la partida del Host en memoria (`WorldSaveData`) y aparecerá en el rancho.
+1. **Sala Online (UDP + Código + NAT Punchthrough / Relay)**: inicia `RelayServer\bin\SlimeRancherMP.RelayServer.exe` (puerto UDP `27016` por defecto), pulsa **Crear Sala Online** en el Host y comparte el código de sala con tus amigos. Si el NAT bloquea P2P directo, el tráfico cae automáticamente al Relay.
+2. **UDP Directo (LAN / IP directa / ZeroTier / Radmin VPN)**: pulsa **Crear Host** (puerto `27015` por defecto) y en el Cliente introduce la IP del Host -> **Unirse (Cliente)**.
+3. **TCP LAN (clásico)**: respaldo fiable por TCP seleccionable en la pestaña **TCP LAN** del menú `F10`.
 
 ### Controles
-- **`F10`**: Abrir/cerrar menú Multiplayer (conectar, opciones de sincronización, lista de jugadores, botón **TP** para teletransportarse y chat).
+- **`F10`**: Abrir/cerrar menú Multiplayer (conectar, opciones de sincronización, lista de jugadores, botón **TP**, herramientas QA y chat).
 - **`Y`**: Abrir chat rápido.
 
 ---
 
 ## Qué está sincronizado
 
-- **Jugadores y Avatar de Beatrix**: posición, rotación, inclinación de cámara, animación procedural (`Bip001`) al caminar/correr/saltar/aspirar, rayo de Vacpack y etiqueta de nombre.
-- **Actores (Slimes, Plorts, Comida)**: simulación autoritativa en el Host (15 Hz dentro de 80 m), marionetas en Cliente con toma de propiedad (`PuppetActor`) al aspirar o sostener con el Vacpack y tombstones anti-duplicación.
-- **Progreso y Mundo (Bloque A)**: llaves compartidas, puertas (`AccessDoor`), Gordos (`GordoEat` sin recompensas duplicadas en Cliente), cápsulas del tesoro (`TreasurePod`) y ranuras de puzle (`PuzzleSlot`).
-- **Economía, Silos y Gadgets (Bloque B)**: ventas y precios diarios del Mercado de Plorts (`EconomyDirector`), contenido de Silos (`SiloStorage` / `SiloCatcher`) y colocación/retirada/rotación de Gadgets (`GadgetSite`).
-- **Ciencia Slime, Mundo y Rancho (Bloque C)**: Refinería, planos e inventario de gadgets (`GadgetDirector`), interruptores (`WorldStateMasterSwitch`), Oasis (`Oasis`), velocidad de comederos (`SlimeFeeder`), bloqueo de comedero/colector en Cliente y avance de tiempo al dormir (`TimeDirector.FastForwardTo`).
+- **Jugadores y Avatar de Beatrix**: posición, rotación, inclinación de cámara, animación procedural completa (caminar, correr, saltar, jetpack, aterrizaje, succión, disparo con retroceso/FX y sujeción) y etiqueta de nombre.
+- **Actores (Slimes, Plorts, Comida, Cajas, Ornamentos, Juguetes y Ecos)**: simulación autoritativa en el Host con lotes UDP seguros para MTU, reparto justo por jugador, despertar de regiones remotas (`RemoteRegionModule`), marionetas en Cliente (`PuppetActor`) con ownership temporal de Vacpack y tombstones anti-duplicación.
+- **Perfiles por `PlayerUUID` (`.srmp`)**: Vacpack, mejoras personales y última posición guardados por jugador de forma independiente al `.sav` del Host.
+- **Progreso y Mundo (Bloque A)**: llaves compartidas (deltas autoritativos), puertas (`AccessDoor`), Gordos (`GordoEat` sin recompensas duplicadas en Cliente), cápsulas del tesoro (`TreasurePod`) y ranuras de puzle (`PuzzleSlot`).
+- **Economía, Silos, Cultivos y Gadgets (Bloque B)**: Newbucks compartidos (deltas autoritativos), mercado de Plorts (`EconomyDirector`), Silos (`SiloStorage` / `SiloCatcher`), plantado/retirada de cultivos (`GardenCatcher` / `LandPlot`) y Gadgets (`GadgetSite`).
+- **Ciencia Slime, Mundo y Rancho (Bloque C)**: Refinería, planos e inventario de gadgets (`GadgetDirector`), interruptores (`WorldStateMasterSwitch`), Oasis (`Oasis`), velocidad de comederos (`SlimeFeeder`), pausa independiente sin congelar `Time.timeScale` y avance de tiempo al dormir (`TimeDirector.FastForwardTo`).
 
 ---
 
 ## Documentación adicional
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): arquitectura técnica, protocolo binario (`PacketType` 1–38), flujo de red y listado de parches Harmony.
-- [docs/ROADMAP.md](docs/ROADMAP.md): bloques completados y próximos pasos sugeridos.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): arquitectura técnica, protocolo binario (`PacketType` 1–43), flujo de red y parches Harmony.
+- [docs/ROADMAP.md](docs/ROADMAP.md): bloques completados y próximos pasos (v0.4.0 Migración de Host/Nube -> v0.5.0 Ranchos Instanciados).

@@ -40,8 +40,11 @@ namespace SlimeRancherMP.Game
         private float _nextAvatarCheckTime;
         private bool _wasInWorld;
         private vp_FPCamera _cachedCamera;
+        private vp_FPController _cachedController;
+        private vp_FPPlayerEventHandler _cachedEvents;
         private WeaponVacuum _cachedVac;
         private GameObject _cachedPlayerObj;
+        private float _lastLocalShootTime = -10f;
 
         public static void BeginApplyingRemote()
         {
@@ -202,7 +205,10 @@ namespace SlimeRancherMP.Game
                 || Identifiable.IsPlort(id)
                 || Identifiable.IsFood(id)
                 || IsCrateIdent(id)
-                || Identifiable.IsOrnament(id);
+                || Identifiable.IsOrnament(id)
+                || Identifiable.IsToy(id)
+                || Identifiable.IsEcho(id)
+                || Identifiable.IsEchoNote(id);
         }
 
         public void ResetSyncState()
@@ -214,6 +220,7 @@ namespace SlimeRancherMP.Game
             LastClientExpelledObj = null;
             _actors.Reset();
             _progress.Reset();
+            _saves.Reset();
             _profiles.Reset();
             _regions.Reset();
             _wasInWorld = false;
@@ -274,6 +281,7 @@ namespace SlimeRancherMP.Game
                 SendLocalPlayerTransform(net);
             }
 
+            _saves.Tick(net);
             _regions.Tick(net, now);
             _actors.Tick(net, now);
             _progress.Tick(net, now);
@@ -287,6 +295,8 @@ namespace SlimeRancherMP.Game
             {
                 _cachedPlayerObj = player;
                 _cachedCamera = player != null ? player.GetComponentInChildren<vp_FPCamera>() : null;
+                _cachedController = player != null ? player.GetComponent<vp_FPController>() : null;
+                _cachedEvents = player != null ? player.GetComponent<vp_FPPlayerEventHandler>() : null;
                 _cachedVac = player != null ? player.GetComponentInChildren<WeaponVacuum>() : null;
             }
         }
@@ -304,6 +314,19 @@ namespace SlimeRancherMP.Game
                 ? (int)SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId()
                 : (int)RegionRegistry.RegionSetId.HOME;
 
+            byte animFlags = RemotePlayerAvatar.FlagHasExtendedState;
+            if (vacActive) animFlags |= RemotePlayerAvatar.FlagVacSuck;
+            if ((Time.realtimeSinceStartup - _lastLocalShootTime) <= 0.18f) animFlags |= RemotePlayerAvatar.FlagVacShoot;
+            if (_cachedVac != null && _cachedVac.IsHolding()) animFlags |= RemotePlayerAvatar.FlagVacHolding;
+            if (_cachedController == null || _cachedController.Grounded) animFlags |= RemotePlayerAvatar.FlagGrounded;
+            if (_cachedEvents != null)
+            {
+                if (_cachedEvents.Run != null && _cachedEvents.Run.Active) animFlags |= RemotePlayerAvatar.FlagSprinting;
+                if (_cachedEvents.Jetpack != null && _cachedEvents.Jetpack.Active) animFlags |= RemotePlayerAvatar.FlagJetpacking;
+                if (_cachedEvents.Jump != null && _cachedEvents.Jump.Active) animFlags |= RemotePlayerAvatar.FlagJumping;
+            }
+            Vector3 vel = _cachedController != null ? _cachedController.Velocity : Vector3.zero;
+
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(net.LocalPlayerId);
@@ -313,6 +336,8 @@ namespace SlimeRancherMP.Game
                 pw.WriteSingle(pitch);
                 pw.WriteBool(vacActive);
                 pw.WriteInt32(regionSetId);
+                pw.WriteByte(animFlags);
+                pw.WriteVector3(vel);
                 net.SendUnreliable(PacketType.PlayerTransform, pw.ToArray(), -1);
             }
         }
@@ -360,6 +385,18 @@ namespace SlimeRancherMP.Game
             }
             else if (SessionAuthority.IsLocalAuthority)
             {
+                if (!string.IsNullOrEmpty(CurrentLocalSaveKey))
+                {
+                    WorldMetadata loadedMeta = _profiles.LoadSidecarForSave(CurrentLocalSaveKey);
+                    if (loadedMeta != null)
+                    {
+                        SessionAuthority.UpdateWorldMetadata(loadedMeta);
+                    }
+                    else
+                    {
+                        SaveHostSidecarNow();
+                    }
+                }
                 foreach (RemotePlayerInfo rp in net.RemotePlayers)
                 {
                     SendInitialWorldToPeer(rp.PlayerId, rp.PlayerUuid);
@@ -401,9 +438,13 @@ namespace SlimeRancherMP.Game
         public void RequestBreakCrateOnHost(long hostActorId) { _actors.RequestBreakCrateOnHost(hostActorId); }
         public void NotifyLocalActorSpawned(long actorId, Identifiable.Id ident, RegionRegistry.RegionSetId reg, Vector3 pos, Quaternion rot, GameObject go) { _actors.NotifyLocalActorSpawned(actorId, ident, reg, pos, rot, go); }
         public void NotifyLocalActorDestroyed(GameObject actorObj) { _actors.NotifyLocalActorDestroyed(actorObj); }
-        public void NotifyLocalVacExpelled() { _profiles.SendLocalProfileToAuthority(); }
+        public void NotifyLocalVacExpelled()
+        {
+            _lastLocalShootTime = Time.realtimeSinceStartup;
+            _profiles.SendLocalProfileToAuthority();
+        }
 
-        public void NotifyLocalCurrencyChanged(int newTotal) { _ranch.NotifyLocalCurrencyChanged(newTotal); }
+        public void NotifyLocalCurrencyChanged(int newTotal, int delta) { _ranch.NotifyLocalCurrencyChanged(newTotal, delta); }
         public void NotifyLocalPlortSold(Identifiable.Id id, int count) { _ranch.NotifyLocalPlortSold(id, count); }
         public void NotifyHostMarketReset(WorldModel wm, int day) { _ranch.NotifyHostMarketReset(wm, day); }
         public void NotifyLocalSiloChanged(SiloStorage silo) { _ranch.NotifyLocalSiloChanged(silo); }
@@ -415,7 +456,7 @@ namespace SlimeRancherMP.Game
         public void NotifyLocalPlotUpgraded(string plotId, LandPlot.Upgrade upgrade) { _ranch.NotifyLocalPlotUpgraded(plotId, upgrade); }
         public void NotifyLocalCropPlanted(string plotId, Identifiable.Id cropId, bool isReplacement) { _ranch.NotifyLocalCropPlanted(plotId, cropId, isReplacement); }
 
-        public void NotifyLocalKeysChanged() { _progress.NotifyLocalKeysChanged(); }
+        public void NotifyLocalKeysChanged(int delta) { _progress.NotifyLocalKeysChanged(delta); }
         public void NotifyLocalDoorStateChanged(string doorId, AccessDoor.State state) { _progress.NotifyLocalDoorStateChanged(doorId, state); }
         public void NotifyHostGordoEatenCount(string gordoId, int eatenCount) { _progress.NotifyHostGordoEatenCount(gordoId, eatenCount); }
         public void NotifyLocalTreasurePodOpened(string podId) { _progress.NotifyLocalTreasurePodOpened(podId); }

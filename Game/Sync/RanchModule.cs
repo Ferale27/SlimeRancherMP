@@ -17,15 +17,18 @@ namespace SlimeRancherMP.Game.Sync
     {
         private static readonly FieldInfo GadgetSiteModelField = AccessTools.Field(typeof(GadgetSite), "model");
 
-        public void NotifyLocalCurrencyChanged(int newTotal)
+        public void NotifyLocalCurrencyChanged(int newTotal, int delta)
         {
             NetworkManager net = NetworkManager.Instance;
             if (net == null || !SessionAuthority.IsSessionActive || WorldSyncController.IsApplyingRemote) return;
             if (Plugin.Instance == null || !Plugin.Instance.SharedMoney.Value) return;
 
+            bool sendAsDelta = SessionAuthority.IsClientMode && delta != 0;
             using (PacketWriter pw = PacketWriter.Rent())
             {
                 pw.WriteInt32(newTotal);
+                pw.WriteBool(sendAsDelta);
+                pw.WriteInt32(sendAsDelta ? delta : 0);
                 net.SendReliable(PacketType.CurrencySync, pw.ToArray(), -1);
             }
         }
@@ -200,7 +203,7 @@ namespace SlimeRancherMP.Game.Sync
         {
             NetworkManager net = NetworkManager.Instance;
             if (net == null || !SessionAuthority.IsSessionActive || WorldSyncController.IsApplyingRemote) return;
-            if (string.IsNullOrEmpty(plotId) || cropId == Identifiable.Id.NONE) return;
+            if (string.IsNullOrEmpty(plotId)) return;
             if (Plugin.Instance == null || !Plugin.Instance.SyncPlots.Value) return;
 
             using (PacketWriter pw = PacketWriter.Rent())
@@ -220,10 +223,34 @@ namespace SlimeRancherMP.Game.Sync
                 case PacketType.CurrencySync:
                     if (Plugin.Instance != null && Plugin.Instance.SharedMoney.Value)
                     {
-                        ApplyRemoteCurrency(pr.ReadInt32());
+                        int total = pr.ReadInt32();
+                        bool isDelta = pr.HasBytes(5) && pr.ReadBool();
+                        int delta = isDelta ? pr.ReadInt32() : 0;
+
                         if (SessionAuthority.IsLocalAuthority)
                         {
-                            net.SendReliable(PacketType.CurrencySync, rawPayload, senderPeerId);
+                            if (isDelta && delta != 0)
+                            {
+                                ApplyRemoteCurrencyDelta(delta);
+                            }
+                            else
+                            {
+                                ApplyRemoteCurrency(total);
+                            }
+                            int authTotal = (SceneContext.Instance != null && SceneContext.Instance.PlayerState != null)
+                                ? SceneContext.Instance.PlayerState.GetCurrency()
+                                : total;
+                            using (PacketWriter pw = PacketWriter.Rent())
+                            {
+                                pw.WriteInt32(authTotal);
+                                pw.WriteBool(false);
+                                pw.WriteInt32(0);
+                                net.SendReliable(PacketType.CurrencySync, pw.ToArray(), -1);
+                            }
+                        }
+                        else if (!isDelta)
+                        {
+                            ApplyRemoteCurrency(total);
                         }
                     }
                     return true;
@@ -401,6 +428,31 @@ namespace SlimeRancherMP.Game.Sync
             return false;
         }
 
+        public static void ApplyRemoteCurrencyDelta(int delta)
+        {
+            if (!WorldSyncController.IsInWorld() || delta == 0) return;
+            PlayerState ps = SceneContext.Instance.PlayerState;
+            if (ps == null) return;
+
+            WorldSyncController.BeginApplyingRemote();
+            try
+            {
+                if (delta > 0)
+                {
+                    ps.AddCurrency(delta, PlayerState.CoinsType.NORM);
+                }
+                else
+                {
+                    int spend = Math.Min(ps.GetCurrency(), -delta);
+                    if (spend > 0) ps.SpendCurrency(spend, false);
+                }
+            }
+            finally
+            {
+                WorldSyncController.EndApplyingRemote();
+            }
+        }
+
         public static void ApplyRemoteCurrency(int total)
         {
             if (!WorldSyncController.IsInWorld()) return;
@@ -487,6 +539,26 @@ namespace SlimeRancherMP.Game.Sync
             if (!WorldSyncController.IsInWorld()) return;
             LandPlotLocation loc = SceneRegistry.GetPlotLocation(instanceId, plotId);
             if (loc == null) return;
+
+            if (cropId == Identifiable.Id.NONE)
+            {
+                LandPlot plot = loc.GetComponentInChildren<LandPlot>();
+                if (plot == null || !plot.HasAttached()) return;
+                WorldSyncController.BeginApplyingRemote();
+                try
+                {
+                    plot.DestroyAttached();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[SRMP] Error limpiando cultivo en plot " + plotId + ": " + ex.Message);
+                }
+                finally
+                {
+                    WorldSyncController.EndApplyingRemote();
+                }
+                return;
+            }
 
             GardenCatcher catcher = loc.GetComponentInChildren<GardenCatcher>();
             if (catcher == null) return;

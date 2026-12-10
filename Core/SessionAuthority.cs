@@ -162,6 +162,15 @@ namespace SlimeRancherMP.Core
             if (!string.IsNullOrEmpty(newAuthorityUuid))
             {
                 AuthorityPlayerUuid = newAuthorityUuid;
+                _isTransportClient = (AuthorityPlayerUuid != SessionIdentity.LocalPlayerUuid);
+            }
+        }
+
+        public static void UpdateWorldMetadata(WorldMetadata worldMeta)
+        {
+            if (worldMeta != null)
+            {
+                SessionIdentity.CurrentWorld = worldMeta;
             }
         }
 

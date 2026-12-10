@@ -190,7 +190,10 @@ namespace SlimeRancherMP.Net
             }
 
             _handshakeDone = false;
-            StatusMessage = "Conectado, esperando handshake...";
+            if (ActiveBackend == TransportBackend.TcpLan)
+            {
+                StatusMessage = "Conectado, esperando handshake...";
+            }
             return true;
         }
 
@@ -320,6 +323,7 @@ namespace SlimeRancherMP.Net
             _transport.DrainEvents(_events);
             for (int i = 0; i < _events.Count; i++)
             {
+                if (!IsConnectedOrHosting) break;
                 ProcessEvent(_events[i]);
             }
 
@@ -381,6 +385,7 @@ namespace SlimeRancherMP.Net
 
         private void SendHandshake()
         {
+            StatusMessage = "Conectado, esperando handshake...";
             string name = Plugin.Instance != null ? Plugin.Instance.EffectivePlayerName : "Rancher";
             string uuidToSend = !string.IsNullOrEmpty(_sessionClientUuid) ? _sessionClientUuid : SessionIdentity.LocalPlayerUuid;
             using (PacketWriter pw = PacketWriter.Rent())
@@ -476,28 +481,39 @@ namespace SlimeRancherMP.Net
                 return;
             }
 
-            if (string.IsNullOrEmpty(peerUuid)
-                || peerUuid == SessionIdentity.LocalPlayerUuid
-                || FindPlayerByUuid(peerUuid) != null)
+            if (string.IsNullOrEmpty(peerUuid) || peerUuid == SessionIdentity.LocalPlayerUuid)
             {
                 string oldUuid = peerUuid;
                 peerUuid = Guid.NewGuid().ToString("N");
                 if (!string.IsNullOrEmpty(oldUuid))
                 {
-                    Plugin.Log.LogInfo("[SRMP] PlayerUUID duplicado detectado (mismo PC); asignado UUID de sesion: " + peerUuid.Substring(0, 8));
+                    Plugin.Log.LogInfo("[SRMP] PlayerUUID igual al Host (mismo PC); asignado UUID de sesion: " + peerUuid.Substring(0, 8));
+                }
+            }
+            else
+            {
+                RemotePlayerInfo existingSameUuid = FindPlayerByUuid(peerUuid);
+                if (existingSameUuid != null && existingSameUuid.PlayerId != peerId)
+                {
+                    int stalePeerId = existingSameUuid.PlayerId;
+                    Plugin.Log.LogInfo("[SRMP] Reconexion detectada para UUID " + (peerUuid.Length >= 8 ? peerUuid.Substring(0, 8) : peerUuid)
+                        + "; reemplazando peer obsoleto #" + stalePeerId + " por #" + peerId);
+                    HandlePeerDisconnected(stalePeerId);
+                    _transport.DisconnectPeer(stalePeerId);
                 }
             }
             if (string.IsNullOrEmpty(peerName)) peerName = "Rancher " + peerId;
 
             int joinSeq = SessionAuthority.AllocateJoinSeq();
-            Vector3 spawnPos = Vector3.zero;
+            Vector3 hostPos = Vector3.zero;
+            if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
+            {
+                hostPos = SceneContext.Instance.Player.transform.position;
+            }
+            Vector3 spawnPos = hostPos;
             if (WorldSyncController.Instance != null && WorldSyncController.IsInWorld())
             {
                 spawnPos = WorldSyncController.Instance.GetInitialSpawnPositionForPeer(peerUuid);
-            }
-            else if (SceneContext.Instance != null && SceneContext.Instance.Player != null)
-            {
-                spawnPos = SceneContext.Instance.Player.transform.position;
             }
 
             RemotePlayerInfo newPlayer = AddOrUpdateRemotePlayer(peerId, peerUuid, joinSeq, peerName, SessionIdentity.WorldInstanceId, spawnPos);
@@ -541,7 +557,7 @@ namespace SlimeRancherMP.Net
                 pw.WriteInt32(SessionAuthority.LocalJoinSeq);
                 pw.WriteString(hostName);
                 pw.WriteString(SessionIdentity.LocalInstanceId);
-                pw.WriteVector3(spawnPos);
+                pw.WriteVector3(hostPos);
 
                 foreach (RemotePlayerInfo other in _players.Values)
                 {
@@ -671,6 +687,14 @@ namespace SlimeRancherMP.Net
             float pitch = pr.ReadSingle();
             bool vacActive = pr.ReadBool();
             int regionSetId = pr.ReadInt32();
+            bool hasExtendedAnim = pr.HasBytes(13);
+            byte animFlags = 0;
+            Vector3 syncedVel = Vector3.zero;
+            if (hasExtendedAnim)
+            {
+                animFlags = pr.ReadByte();
+                syncedVel = pr.ReadVector3();
+            }
 
             if (playerId == LocalPlayerId) return;
 
@@ -691,7 +715,14 @@ namespace SlimeRancherMP.Net
                 }
                 if (sameInstance)
                 {
-                    info.Avatar.ApplySnapshot(pos, yaw, pitch, vacActive);
+                    if (hasExtendedAnim)
+                    {
+                        info.Avatar.ApplySnapshot(pos, yaw, pitch, animFlags, syncedVel);
+                    }
+                    else
+                    {
+                        info.Avatar.ApplySnapshot(pos, yaw, pitch, vacActive);
+                    }
                 }
             }
 

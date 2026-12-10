@@ -43,7 +43,14 @@ namespace SlimeRancherMP.UI
                 _portInput = Plugin.Instance.EffectivePort.ToString();
                 _relayHostInput = Plugin.Instance.RelayHost.Value;
                 _relayPortInput = Plugin.Instance.RelayPort.Value.ToString();
-                _connTab = string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+                if (string.Equals(Plugin.Instance.TransportMode.Value, "TCP", StringComparison.OrdinalIgnoreCase))
+                {
+                    _connTab = 2;
+                }
+                else
+                {
+                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 0 : 1;
+                }
                 _nameInput = Plugin.Instance.EffectivePlayerName;
                 _initializedInputs = true;
             }
@@ -371,14 +378,23 @@ namespace SlimeRancherMP.UI
                     {
                         if (GUILayout.Button("TP", GUILayout.Width(36)))
                         {
-                            vp_FPController ctrl = SceneContext.Instance.Player.GetComponent<vp_FPController>();
-                            if (ctrl != null)
+                            MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId localReg = SceneContext.Instance.RegionRegistry != null
+                                ? SceneContext.Instance.RegionRegistry.GetCurrentRegionSetId()
+                                : MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId.HOME;
+                            MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId targetReg =
+                                (MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId)rp.RegionSetId;
+                            if (!Enum.IsDefined(typeof(MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId), targetReg)
+                                || targetReg == MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId.UNSET)
                             {
-                                ctrl.SetPosition(rp.Position + Vector3.up * 0.5f);
+                                targetReg = MonomiPark.SlimeRancher.Regions.RegionRegistry.RegionSetId.HOME;
+                            }
+                            if (localReg != targetReg)
+                            {
+                                net.AddSystemChat("No puedes teletransportarte a " + rp.Name + ": esta en otra zona/mapa.");
                             }
                             else
                             {
-                                SceneContext.Instance.Player.transform.position = rp.Position + Vector3.up * 0.5f;
+                                TeleportLocalPlayer(rp.Position + Vector3.up * 0.5f);
                             }
                         }
                     }

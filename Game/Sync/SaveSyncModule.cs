@@ -18,7 +18,45 @@ namespace SlimeRancherMP.Game.Sync
     /// </summary>
     public sealed class SaveSyncModule
     {
+        private struct PendingSaveSend
+        {
+            public int PeerId;
+            public byte[] Payload;
+            public int SaveVersion;
+            public int CompressedKb;
+            public int RawKb;
+        }
+
         private readonly List<ActorModel> _snapshotActorsBuffer = new List<ActorModel>(160);
+        private readonly object _pendingSendLock = new object();
+        private readonly Queue<PendingSaveSend> _pendingSends = new Queue<PendingSaveSend>();
+
+        public void Reset()
+        {
+            lock (_pendingSendLock)
+            {
+                _pendingSends.Clear();
+            }
+        }
+
+        public void Tick(NetworkManager net)
+        {
+            if (net == null || !SessionAuthority.IsLocalAuthority) return;
+            while (true)
+            {
+                PendingSaveSend pending;
+                lock (_pendingSendLock)
+                {
+                    if (_pendingSends.Count == 0) break;
+                    pending = _pendingSends.Dequeue();
+                }
+
+                net.SendToPeer(pending.PeerId, PacketType.WorldSaveData, pending.Payload);
+                Plugin.Log.LogInfo(string.Format(
+                    "[SRMP] Partida enviada a peer #{0} (v{1}, {2} KB comprimido / {3} KB raw).",
+                    pending.PeerId, pending.SaveVersion, pending.CompressedKb, pending.RawKb));
+            }
+        }
 
         public void SendWorldSaveToPeer(int peerId, ActorSyncModule actors)
         {
@@ -49,22 +87,31 @@ namespace SlimeRancherMP.Game.Sync
                 string worldUuid = meta.WorldUUID;
                 int saveVersion = meta.SaveVersion;
 
-                // Offload GZip compression + framing onto worker thread so main thread never hitches
+                // Offload GZip compression onto worker thread, then marshal transport send back to Unity main thread
                 ThreadPool.QueueUserWorkItem(delegate (object state)
                 {
                     try
                     {
                         byte[] compressed = CompressBytes(rawBytes);
+                        byte[] payload;
                         using (PacketWriter pw = PacketWriter.Rent())
                         {
                             pw.WriteString(worldUuid);
                             pw.WriteInt32(saveVersion);
                             pw.WriteBytes(compressed);
-                            net.SendToPeer(peerId, PacketType.WorldSaveData, pw.ToArray());
+                            payload = pw.ToArray();
                         }
-                        Plugin.Log.LogInfo(string.Format(
-                            "[SRMP] Partida enviada a peer #{0} (v{1}, {2} KB comprimido / {3} KB raw).",
-                            peerId, saveVersion, compressed.Length / 1024, rawBytes.Length / 1024));
+                        lock (_pendingSendLock)
+                        {
+                            _pendingSends.Enqueue(new PendingSaveSend
+                            {
+                                PeerId = peerId,
+                                Payload = payload,
+                                SaveVersion = saveVersion,
+                                CompressedKb = compressed.Length / 1024,
+                                RawKb = rawBytes.Length / 1024
+                            });
+                        }
                     }
                     catch (Exception bgEx)
                     {

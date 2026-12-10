@@ -213,17 +213,33 @@ namespace SlimeRancherMP.Game
                     for (int i = 0; i < lights.Length; i++) Destroy(lights[i]);
 
                     fx.transform.SetParent(_modelRoot, false);
-                    _vacFxBaseLocalRot = localVac.vacFX.transform.localRotation;
+
+                    // Compute exact orientation offset of vacFX relative to WeaponVacuum's real suction axis
+                    // (vacOrigin.transform.up) so intermediate parent rotations on 'vac shape' never tilt the vortex.
+                    Vector3 aimFwd = localVac.vacOrigin != null
+                        ? localVac.vacOrigin.transform.up
+                        : (Camera.main != null ? Camera.main.transform.forward : localVac.transform.forward);
+                    if (aimFwd.sqrMagnitude < 0.0001f) aimFwd = Vector3.forward;
+                    aimFwd.Normalize();
+
+                    Vector3 playerUp = SceneContext.Instance.Player.transform.up;
+                    Vector3 aimUp = Vector3.ProjectOnPlane(playerUp, aimFwd);
+                    if (aimUp.sqrMagnitude < 0.0001f)
+                    {
+                        aimUp = localVac.vacOrigin != null ? localVac.vacOrigin.transform.forward : Vector3.up;
+                    }
+                    Quaternion aimBasis = Quaternion.LookRotation(aimFwd, aimUp.normalized);
+                    _vacFxBaseLocalRot = Quaternion.Inverse(aimBasis) * localVac.vacFX.transform.rotation;
+
                     float fxScale = _officialInstance != null ? _officialInstance.localScale.x : 1f;
                     fx.transform.localScale = Vector3.one * fxScale;
                     fx.SetActive(false);
                     _vacFxObj = fx;
 
                     Plugin.Log.LogInfo(string.Format(
-                        "[SRMP] vacFX clonado (parent={0}, localPos={1}, localRot={2}, scale={3:0.00}).",
+                        "[SRMP] vacFX clonado (parent={0}, baseOffsetRot={1}, scale={2:0.00}).",
                         localVac.vacFX.transform.parent != null ? localVac.vacFX.transform.parent.name : "null",
-                        localVac.vacFX.transform.localPosition,
-                        localVac.vacFX.transform.localRotation.eulerAngles,
+                        _vacFxBaseLocalRot.eulerAngles,
                         fxScale));
                 }
                 catch (Exception ex)
@@ -1213,8 +1229,10 @@ namespace SlimeRancherMP.Game
 
                 if (showVacFx)
                 {
+                    Vector3 fxUp = Vector3.ProjectOnPlane(upAxis, nozzleDir);
+                    if (fxUp.sqrMagnitude < 0.0001f) fxUp = fwdAxis;
                     _vacFxObj.transform.position = nozzlePos + nozzleDir * 0.20f;
-                    _vacFxObj.transform.rotation = Quaternion.LookRotation(nozzleDir, upAxis) * _vacFxBaseLocalRot;
+                    _vacFxObj.transform.rotation = Quaternion.LookRotation(nozzleDir, fxUp.normalized) * _vacFxBaseLocalRot;
                 }
 
                 if (_vacFxObj.activeSelf != showVacFx)

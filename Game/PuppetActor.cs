@@ -49,6 +49,7 @@ namespace SlimeRancherMP.Game
 
         public long HostActorId { get; set; }
         public bool IsLocallyOwned { get; set; }
+        public bool IsRegisteredInSyncLoop { get; set; }
 
         private Vector3 _targetPos;
         private Quaternion _targetRot;
@@ -62,6 +63,9 @@ namespace SlimeRancherMP.Game
         private bool _defaultUseGravity = true;
         private Vacuumable _vac;
         private ResourceCycle _rc;
+        private SlimeAppearanceApplicator _appearanceApp;
+        private SlimeFeral _slimeFeral;
+        private byte _lastAppliedSlimeState = 255;
 
         private void Awake()
         {
@@ -73,6 +77,8 @@ namespace SlimeRancherMP.Game
             }
             _vac = GetComponent<Vacuumable>();
             _rc = GetComponent<ResourceCycle>();
+            _appearanceApp = GetComponent<SlimeAppearanceApplicator>();
+            _slimeFeral = GetComponent<SlimeFeral>();
             _baseScale = transform.localScale;
             if (_baseScale.x <= 0.001f) _baseScale = Vector3.one;
         }
@@ -81,7 +87,7 @@ namespace SlimeRancherMP.Game
         {
             _targetPos = pos;
             _targetRot = rot;
-            if (!_hasSnapshot)
+            if (!_hasSnapshot || !gameObject.activeInHierarchy || !enabled)
             {
                 transform.position = pos;
                 transform.rotation = rot;
@@ -98,6 +104,16 @@ namespace SlimeRancherMP.Game
         public bool WasRecentlyLocallyOwned(float windowSeconds)
         {
             return IsLocallyOwned || (Time.realtimeSinceStartup - _lastOwnedTime) <= windowSeconds;
+        }
+
+        public void RestorePhysicsDefaults()
+        {
+            if (_rb != null)
+            {
+                _rb.useGravity = _defaultUseGravity;
+                _rb.constraints = _defaultConstraints;
+            }
+            IsLocallyOwned = false;
         }
 
         public void SetLocalOwnership(bool owned)
@@ -117,6 +133,14 @@ namespace SlimeRancherMP.Game
         public void ApplyRemoteResourceState(byte resState, float scale)
         {
             if (resState == 255) return;
+            if (!gameObject.activeInHierarchy || !enabled) return;
+
+            // Bit 7 (0x80) indicates packed Slime visual/emotion state (SlimeExpression + Feral + Glitch)
+            if ((resState & 0x80) != 0)
+            {
+                ApplyRemoteSlimeVisualState(resState);
+                return;
+            }
 
             if (_rc == null) _rc = GetComponent<ResourceCycle>();
             if (_vac == null) _vac = GetComponent<Vacuumable>();
@@ -178,22 +202,63 @@ namespace SlimeRancherMP.Game
             }
         }
 
-        private void Update()
+        private void ApplyRemoteSlimeVisualState(byte packed)
         {
-            if (!SessionAuthority.IsClientMode)
+            if (packed == _lastAppliedSlimeState) return;
+            _lastAppliedSlimeState = packed;
+
+            SlimeFace.SlimeExpression expr = (SlimeFace.SlimeExpression)(packed & 0x1F);
+            bool isFeral = (packed & 0x20) != 0;
+
+            if (_slimeFeral == null) _slimeFeral = GetComponent<SlimeFeral>();
+            if (_slimeFeral != null)
             {
-                if (_rb != null)
+                bool curFeral = _slimeFeral.IsFeral();
+                if (isFeral != curFeral)
                 {
-                    if (_rb.useGravity != _defaultUseGravity) _rb.useGravity = _defaultUseGravity;
-                    if (_rb.constraints != _defaultConstraints) _rb.constraints = _defaultConstraints;
+                    WorldSyncController.BeginApplyingRemote();
+                    try
+                    {
+                        if (isFeral) _slimeFeral.SetFeral();
+                        else _slimeFeral.ClearFeral(true);
+                    }
+                    catch { }
+                    finally
+                    {
+                        WorldSyncController.EndApplyingRemote();
+                    }
                 }
-                return;
             }
 
+            if (_appearanceApp == null) _appearanceApp = GetComponent<SlimeAppearanceApplicator>();
+            if (_appearanceApp != null && _appearanceApp.Appearance != null && _appearanceApp.Appearance.Face != null)
+            {
+                try
+                {
+                    _appearanceApp.SetExpression(expr);
+                }
+                catch { }
+            }
+            else
+            {
+                // Appearance not initialized yet; retry on next batch
+                _lastAppliedSlimeState = 255;
+            }
+        }
+
+        /// <summary>
+        /// Event-driven ownership transition invoked immediately from Vacuumable capture/release/SetHeld hooks
+        /// (and as a safety check for owned/captive puppets during centralized ticking).
+        /// </summary>
+        public void OnVacuumStateChanged()
+        {
+            if (!SessionAuthority.IsClientMode) return;
             if (GameContext.Instance != null && GameContext.Instance.AutoSaveDirector != null && GameContext.Instance.AutoSaveDirector.IsLoadingGame())
             {
                 return;
             }
+            if (_vac == null) _vac = GetComponent<Vacuumable>();
+            if (_rb == null) _rb = GetComponent<Rigidbody>();
 
             // Only treat captive joints belonging to the local player's Vacpack as local ownership;
             // tree branch joints on fruits must NOT trigger ownership claims.
@@ -210,19 +275,43 @@ namespace SlimeRancherMP.Game
                 if (WorldSyncController.Instance != null)
                 {
                     Vector3 vel = _rb != null ? _rb.velocity : Vector3.zero;
-                    Vector3 safePos = WorldSyncController.ClampSafeSpawnPosition(transform.position, ref vel);
+                    Vector3 clampedVel = vel;
+                    Vector3 safePos = WorldSyncController.ClampSafeSpawnPosition(transform.position, ref clampedVel);
+                    // Preserve full throw velocity for crates so point-blank throws still break on Host impact
+                    Vector3 sendVel = WorldSyncController.IsCrateIdent(Identifiable.GetId(gameObject)) ? vel : clampedVel;
                     transform.position = safePos;
-                    WorldSyncController.Instance.ReleaseActorOwnership(HostActorId, safePos, transform.rotation, vel);
+                    WorldSyncController.Instance.ReleaseActorOwnership(HostActorId, safePos, transform.rotation, sendVel);
                 }
                 SetLocalOwnership(false);
                 _targetPos = transform.position;
                 _targetRot = transform.rotation;
             }
+        }
+
+        /// <summary>
+        /// Centralized per-frame tick driven by ActorSyncModule (avoids hundreds of separate MonoBehaviour.Update calls).
+        /// </summary>
+        public void TickPuppet(float dt, float now)
+        {
+            if (!SessionAuthority.IsClientMode)
+            {
+                if (_rb != null)
+                {
+                    if (_rb.useGravity != _defaultUseGravity) _rb.useGravity = _defaultUseGravity;
+                    if (_rb.constraints != _defaultConstraints) _rb.constraints = _defaultConstraints;
+                }
+                return;
+            }
+
+            // Fast safety check only when owned or currently interacting with a Vacpack/joint
+            if (IsLocallyOwned || (_vac != null && (_vac.isHeld() || _vac.isCaptive())))
+            {
+                OnVacuumStateChanged();
+            }
 
             if (IsLocallyOwned)
             {
-                _lastOwnedTime = Time.realtimeSinceStartup;
-                float now = Time.realtimeSinceStartup;
+                _lastOwnedTime = now;
                 if (now >= _nextOwnerSendTime && WorldSyncController.Instance != null)
                 {
                     _nextOwnerSendTime = now + 0.05f; // 20 Hz while vacuuming
@@ -235,7 +324,7 @@ namespace SlimeRancherMP.Game
 
             if (_rb != null && !_rb.isKinematic)
             {
-                _rb.useGravity = false;
+                if (_rb.useGravity) _rb.useGravity = false;
                 if (_rb.constraints != RigidbodyConstraints.FreezeAll)
                 {
                     _rb.constraints = RigidbodyConstraints.FreezeAll;
@@ -244,7 +333,6 @@ namespace SlimeRancherMP.Game
                 _rb.angularVelocity = Vector3.zero;
             }
 
-            float dt = Time.deltaTime;
             float t = Mathf.Clamp01(dt * 18f);
 
             if ((transform.position - _targetPos).sqrMagnitude > 144f)

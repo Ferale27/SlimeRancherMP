@@ -27,6 +27,10 @@
       <HintPath>$(SlimeRancherDir)\SlimeRancher_Data\Managed\Assembly-CSharp.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Assembly-CSharp-firstpass">
+      <HintPath>$(SlimeRancherDir)\SlimeRancher_Data\Managed\Assembly-CSharp-firstpass.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine">
       <HintPath>$(SlimeRancherDir)\SlimeRancher_Data\Managed\UnityEngine.dll</HintPath>
       <Private>false</Private>

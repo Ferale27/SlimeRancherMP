@@ -19,7 +19,7 @@ namespace SlimeRancherMP
     {
         public const string PluginGuid = "com.ferale.slimeranchermp";
         public const string PluginName = "SlimeRancherMP";
-        public const string PluginVersion = "0.3.1";
+        public const string PluginVersion = "0.3.2";
 
         private static bool _resolverRegistered;
         private static Assembly _liteNetLibAsm;

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using HarmonyLib;
 using MonomiPark.SlimeRancher.DataModel;
 using SlimeRancherMP.Core;
 using SlimeRancherMP.Net;
@@ -15,6 +17,9 @@ namespace SlimeRancherMP.Game.Sync
     /// </summary>
     public sealed class PlayerProfileModule
     {
+        private static readonly MethodInfo CheckAllUpgradeLockersMethod =
+            AccessTools.Method(typeof(PlayerState), "CheckAllUpgradeLockers");
+
         public sealed class PlayerProfileData
         {
             public string PlayerUuid;
@@ -337,6 +342,37 @@ namespace SlimeRancherMP.Game.Sync
                     else player.transform.position = profile.Position;
                 }
 
+                // Reset inherited Host upgrades before applying this player's personal upgrades
+                // so new/returning clients get their exact personal gear and Vacpack slot capacities.
+                PlayerModel pm = SceneContext.Instance.GameModel != null ? SceneContext.Instance.GameModel.GetPlayerModel() : null;
+                if (pm != null)
+                {
+                    pm.maxHealth = 100;
+                    pm.maxEnergy = 100;
+                    pm.maxAmmo = 20;
+                    pm.hasJetpack = false;
+                    pm.jetpackEfficiency = 1f;
+                    pm.runEfficiency = 1f;
+                    pm.hasAirBurst = false;
+                    pm.SetUpgrades(new List<PlayerState.Upgrade>(profile.Upgrades));
+                    pm.currHealth = Mathf.Min(pm.currHealth, pm.maxHealth);
+                    pm.currEnergy = Mathf.Min(pm.currEnergy, pm.maxEnergy);
+                    if (CheckAllUpgradeLockersMethod != null)
+                    {
+                        CheckAllUpgradeLockersMethod.Invoke(ps, null);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < profile.Upgrades.Count; i++)
+                    {
+                        if (!ps.HasUpgrade(profile.Upgrades[i]))
+                        {
+                            ps.AddUpgrade(profile.Upgrades[i]);
+                        }
+                    }
+                }
+
                 Ammo ammo = ps.Ammo;
                 if (ammo != null && profile.SlotIds != null && profile.SlotCounts != null)
                 {
@@ -352,16 +388,8 @@ namespace SlimeRancherMP.Game.Sync
                         }
                     }
                 }
-                Plugin.Log.LogInfo(string.Format("[SRMP] Perfil aplicado (pos={0}, slots={1}).",
-                    profile.Position, profile.SlotIds != null ? profile.SlotIds.Length : 0));
-
-                for (int i = 0; i < profile.Upgrades.Count; i++)
-                {
-                    if (!ps.HasUpgrade(profile.Upgrades[i]))
-                    {
-                        ps.AddUpgrade(profile.Upgrades[i]);
-                    }
-                }
+                Plugin.Log.LogInfo(string.Format("[SRMP] Perfil aplicado (pos={0}, slots={1}, upgrades={2}).",
+                    profile.Position, profile.SlotIds != null ? profile.SlotIds.Length : 0, profile.Upgrades.Count));
             }
             finally
             {

@@ -63,7 +63,7 @@ namespace SlimeRancherMP.Net
         private NetManager _net;
         private NetPeer _directServerPeer;
         private NetPeer _relayPeer;
-        private int _nextPeerId = 1;
+        private int _nextPeerId = 2; // Host is always PlayerId 1; clients start at 2
         private int _nextMsgId = 1;
 
         private bool _onlineMode;
@@ -293,7 +293,7 @@ namespace SlimeRancherMP.Net
             _relayedPeerIds.Clear();
             _chunkAssemblies.Clear();
             _events.Clear();
-            _nextPeerId = 1;
+            _nextPeerId = 2;
             _onlineMode = false;
             _usingRelayFallback = false;
             _clientAwaitingPunch = false;
@@ -666,6 +666,23 @@ namespace SlimeRancherMP.Net
                 }
                 else if (_onlineMode && Role == NetworkRole.Host)
                 {
+                    _roomCode = "";
+                    if (_relayedPeerIds.Count > 0)
+                    {
+                        List<int> dropped = new List<int>(_relayedPeerIds);
+                        _relayedPeerIds.Clear();
+                        for (int i = 0; i < dropped.Count; i++)
+                        {
+                            int rPeerId = dropped[i];
+                            ClearChunksForPeer(rPeerId);
+                            _events.Enqueue(new TransportEvent
+                            {
+                                Kind = TransportEvent.EventKind.PeerDisconnected,
+                                PeerId = rPeerId,
+                                Message = "Conexion con el servidor de salas perdida."
+                            });
+                        }
+                    }
                     _events.Enqueue(new TransportEvent
                     {
                         Kind = TransportEvent.EventKind.Error,
