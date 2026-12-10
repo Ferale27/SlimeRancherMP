@@ -271,6 +271,10 @@ namespace SlimeRancherMP.Net
                     }
                 }
             }
+            else if (_ms.CanWrite == false)
+            {
+                return;
+            }
             _bw.Close();
             _ms.Dispose();
         }
@@ -372,6 +376,11 @@ namespace SlimeRancherMP.Net
         {
             int len = _br.ReadInt32();
             if (len <= 0) return new byte[0];
+            long remaining = _ms.Length - _ms.Position;
+            if (len > NetPacket.MaxPacketBytes || len > remaining)
+            {
+                throw new EndOfStreamException("Invalid byte array length in packet: " + len);
+            }
             return _br.ReadBytes(len);
         }
 

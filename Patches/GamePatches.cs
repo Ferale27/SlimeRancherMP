@@ -473,10 +473,21 @@ namespace SlimeRancherMP.Patches
         }
 
         [HarmonyPatch(typeof(TimeDirector), "FastForwardTo")]
+        [HarmonyPrefix]
+        private static void TimeDirector_FastForwardTo_Prefix(TimeDirector __instance, ref double fastForwardUntil)
+        {
+            if (SessionAuthority.IsClientMode && WorldSyncController.IsLocalDeathFastForward && !WorldSyncController.IsApplyingRemote && __instance != null)
+            {
+                // Individual client knockout must not warp shared world time; keep respawn/ammo-loss native without skipping hours.
+                fastForwardUntil = __instance.WorldTime();
+            }
+        }
+
+        [HarmonyPatch(typeof(TimeDirector), "FastForwardTo")]
         [HarmonyPostfix]
         private static void TimeDirector_FastForwardTo_Postfix(double fastForwardUntil)
         {
-            if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null) return;
+            if (WorldSyncController.IsApplyingRemote || WorldSyncController.IsLocalDeathFastForward || WorldSyncController.Instance == null) return;
             WorldSyncController.Instance.NotifyLocalFastForward(fastForwardUntil);
         }
 
@@ -882,9 +893,20 @@ namespace SlimeRancherMP.Patches
         }
 
         [HarmonyPatch(typeof(WeaponVacuum), "ExpelHeld")]
+        [HarmonyPrefix]
+        private static void WeaponVacuum_ExpelHeld_Prefix()
+        {
+            if (IsClientSyncingActors() && !WorldSyncController.IsApplyingRemote)
+            {
+                WorldSyncController.IsSuppressingPuppetVacRelease = true;
+            }
+        }
+
+        [HarmonyPatch(typeof(WeaponVacuum), "ExpelHeld")]
         [HarmonyPostfix]
         private static void WeaponVacuum_ExpelHeld_Postfix()
         {
+            WorldSyncController.IsSuppressingPuppetVacRelease = false;
             if (!WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
             {
                 WorldSyncController.Instance.NotifyLocalVacExpelled();
@@ -898,6 +920,8 @@ namespace SlimeRancherMP.Patches
             if (WorldSyncController.IsApplyingRemote || WorldSyncController.Instance == null || toExpel == null) return;
             if (!IsClientSyncingActors()) return;
 
+            WorldSyncController.IsSuppressingPuppetVacRelease = true;
+
             // Only flag ammo expulsion if toExpel is a prefab (not an already-mapped world instance)
             if (WorldSyncController.Instance.GetMappedHostActorId(toExpel) == 0)
             {
@@ -910,6 +934,8 @@ namespace SlimeRancherMP.Patches
         [HarmonyPostfix]
         private static void WeaponVacuum_Expel_Postfix(GameObject toExpel)
         {
+            WorldSyncController.IsSuppressingPuppetVacRelease = false;
+
             if (!WorldSyncController.IsApplyingRemote && WorldSyncController.Instance != null)
             {
                 WorldSyncController.Instance.NotifyLocalVacExpelled();
@@ -987,6 +1013,12 @@ namespace SlimeRancherMP.Patches
                 if (WorldSyncController.IsClientExpelling)
                 {
                     WorldSyncController.LastClientExpelledObj = __result;
+                    return;
+                }
+                if (WorldSyncController.IsSuppressingRemotePodSpawns && WorldSyncController.IsSyncableIdent(ident))
+                {
+                    // Physical TreasurePod rewards are spawned authoritatively by Host via ActorSpawned
+                    WorldSyncController.DestroyTempClientObject(__result);
                     return;
                 }
                 bool isLoading = GameContext.Instance != null

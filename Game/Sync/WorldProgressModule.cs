@@ -369,7 +369,10 @@ namespace SlimeRancherMP.Game.Sync
             _lastEndFirecolumnsTime = wm.endFirecolumnsTime;
             _lastMarketChecksum = marketChecksum;
 
-            net.SendReliable(PacketType.WorldModelSync, BuildWorldModelPayload(wm, econChanged || marketChanged), -1);
+            if (net.PlayerCount > 1)
+            {
+                net.SendReliable(PacketType.WorldModelSync, BuildWorldModelPayload(wm, econChanged || marketChanged), -1);
+            }
         }
 
         public void NotifyLocalKeysChanged(int delta)
@@ -793,7 +796,9 @@ namespace SlimeRancherMP.Game.Sync
                     }
                 }
 
-                if ((econSeedChanged || newMarket != null) && SceneContext.Instance.EconomyDirector != null && SceneContext.Instance.TimeDirector != null)
+                // Only trigger EconomyDirector.ResetPrices when econSeed changes (daily rollovers/initial sync);
+                // mid-day plort sales update marketSaturation without re-rolling today's prices.
+                if (econSeedChanged && SceneContext.Instance.EconomyDirector != null && SceneContext.Instance.TimeDirector != null)
                 {
                     SceneContext.Instance.EconomyDirector.ResetPrices(wm, SceneContext.Instance.TimeDirector.CurrDay());
                 }
@@ -972,7 +977,16 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld() || string.IsNullOrEmpty(doorId)) return;
             AccessDoor d = SceneRegistry.GetDoor(SessionIdentity.WorldInstanceId, doorId);
-            if (d == null) return;
+            if (d == null)
+            {
+                Dictionary<string, AccessDoorModel> allDoors = SceneContext.Instance.GameModel.AllDoors();
+                AccessDoorModel dm;
+                if (allDoors != null && allDoors.TryGetValue(doorId, out dm) && dm != null)
+                {
+                    dm.state = state;
+                }
+                return;
+            }
 
             WorldSyncController.BeginApplyingRemote();
             try
@@ -1000,7 +1014,7 @@ namespace SlimeRancherMP.Game.Sync
             if (!WorldSyncController.IsInWorld() || string.IsNullOrEmpty(gordoId)) return;
 
             Dictionary<string, GordoModel> allGordos = SceneContext.Instance.GameModel.AllGordos();
-            GordoModel gm;
+            GordoModel gm = null;
             if (allGordos != null && allGordos.TryGetValue(gordoId, out gm) && gm != null)
             {
                 gm.gordoEatenCount = eatenCount;
@@ -1019,7 +1033,19 @@ namespace SlimeRancherMP.Game.Sync
 
                 if (eatenCount != GordoEat.ALREADY_BURST_FLAG && eatenCount >= g.GetTargetCount() && !g.HasPopped())
                 {
-                    g.StartCoroutine("ReachedTarget");
+                    if (g.gameObject.activeInHierarchy)
+                    {
+                        g.StartCoroutine("ReachedTarget");
+                    }
+                    else
+                    {
+                        // Inactive/proxied region cannot run coroutines: mark burst in model so Gordo stays popped on return
+                        if (gm != null) gm.gordoEatenCount = GordoEat.ALREADY_BURST_FLAG;
+                        if (GordoSetEatenCountMethod != null)
+                        {
+                            GordoSetEatenCountMethod.Invoke(g, new object[] { GordoEat.ALREADY_BURST_FLAG });
+                        }
+                    }
                 }
             }
             finally
@@ -1032,9 +1058,20 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld() || string.IsNullOrEmpty(podId)) return;
             TreasurePod p = SceneRegistry.GetPod(SessionIdentity.WorldInstanceId, podId);
-            if (p == null) return;
+            if (p == null)
+            {
+                Dictionary<string, TreasurePodModel> allPods = SceneContext.Instance.GameModel.AllPods();
+                TreasurePodModel pm;
+                if (allPods != null && allPods.TryGetValue(podId, out pm) && pm != null)
+                {
+                    pm.state = TreasurePod.State.OPEN;
+                }
+                return;
+            }
 
             WorldSyncController.BeginApplyingRemote();
+            bool suppressLocalRewards = SessionAuthority.IsClientMode;
+            if (suppressLocalRewards) WorldSyncController.IsSuppressingRemotePodSpawns = true;
             try
             {
                 if (p.CurrState != TreasurePod.State.OPEN)
@@ -1044,6 +1081,7 @@ namespace SlimeRancherMP.Game.Sync
             }
             finally
             {
+                if (suppressLocalRewards) WorldSyncController.IsSuppressingRemotePodSpawns = false;
                 WorldSyncController.EndApplyingRemote();
             }
         }
@@ -1080,6 +1118,7 @@ namespace SlimeRancherMP.Game.Sync
             if (gm == null) return;
 
             int matCount = pr.ReadInt32();
+            if (matCount < 0 || matCount > 1024) return;
             Dictionary<Identifiable.Id, int> mats = new Dictionary<Identifiable.Id, int>(matCount);
             for (int i = 0; i < matCount; i++)
             {
@@ -1089,6 +1128,7 @@ namespace SlimeRancherMP.Game.Sync
             }
 
             int gadCount = pr.ReadInt32();
+            if (gadCount < 0 || gadCount > 1024) return;
             Dictionary<Gadget.Id, int> gads = new Dictionary<Gadget.Id, int>(gadCount);
             for (int i = 0; i < gadCount; i++)
             {
@@ -1098,6 +1138,7 @@ namespace SlimeRancherMP.Game.Sync
             }
 
             int bpCount = pr.ReadInt32();
+            if (bpCount < 0 || bpCount > 1024) return;
             HashSet<Gadget.Id> bps = new HashSet<Gadget.Id>();
             for (int i = 0; i < bpCount; i++)
             {
@@ -1180,9 +1221,17 @@ namespace SlimeRancherMP.Game.Sync
             try
             {
                 Oasis o = SceneRegistry.GetOasis(SessionIdentity.WorldInstanceId, oasisId);
-                if (o != null && !o.IsLive())
+                if (o != null)
                 {
-                    o.SetLive(false);
+                    if (!o.IsLive()) o.SetLive(false);
+                    return;
+                }
+
+                Dictionary<string, OasisModel> allOases = SceneContext.Instance.GameModel.AllOases();
+                OasisModel om;
+                if (allOases != null && allOases.TryGetValue(oasisId, out om) && om != null)
+                {
+                    om.isLive = true;
                 }
             }
             finally

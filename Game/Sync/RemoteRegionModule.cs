@@ -27,6 +27,9 @@ namespace SlimeRancherMP.Game.Sync
             public readonly List<Renderer> Renderers = new List<Renderer>(64);
             public readonly List<Light> Lights = new List<Light>(8);
             public readonly List<ParticleSystem> Particles = new List<ParticleSystem>(16);
+            public readonly List<Terrain> Terrains = new List<Terrain>(4);
+            public readonly List<bool> TerrainPrevHeightmap = new List<bool>(4);
+            public readonly List<bool> TerrainPrevTrees = new List<bool>(4);
         }
 
         private sealed class PeerRegionState
@@ -200,6 +203,21 @@ namespace SlimeRancherMP.Game.Sync
                 }
             }
 
+            Terrain[] terrains = r.root.GetComponentsInChildren<Terrain>(false);
+            for (int i = 0; i < terrains.Length; i++)
+            {
+                Terrain ter = terrains[i];
+                if (ter == null) continue;
+                if (ter.drawHeightmap || ter.drawTreesAndFoliage)
+                {
+                    sv.Terrains.Add(ter);
+                    sv.TerrainPrevHeightmap.Add(ter.drawHeightmap);
+                    sv.TerrainPrevTrees.Add(ter.drawTreesAndFoliage);
+                    ter.drawHeightmap = false;
+                    ter.drawTreesAndFoliage = false;
+                }
+            }
+
             _suppressedVisuals[r] = sv;
 
             // Keep distant low-poly proxy mesh visible to Host so there is no visual hole on the horizon
@@ -219,12 +237,12 @@ namespace SlimeRancherMP.Game.Sync
             for (int i = 0; i < sv.Renderers.Count; i++)
             {
                 Renderer rend = sv.Renderers[i];
-                if (rend != null) rend.enabled = true;
+                if (rend != null && rend.gameObject != null && rend.gameObject.activeSelf) rend.enabled = true;
             }
             for (int i = 0; i < sv.Lights.Count; i++)
             {
                 Light lt = sv.Lights[i];
-                if (lt != null) lt.enabled = true;
+                if (lt != null && lt.gameObject != null && lt.gameObject.activeSelf) lt.enabled = true;
             }
             for (int i = 0; i < sv.Particles.Count; i++)
             {
@@ -234,6 +252,15 @@ namespace SlimeRancherMP.Game.Sync
                     ParticleSystem.EmissionModule em = ps.emission;
                     em.enabled = true;
                     if (ps.gameObject.activeInHierarchy) ps.Play(false);
+                }
+            }
+            for (int i = 0; i < sv.Terrains.Count; i++)
+            {
+                Terrain ter = sv.Terrains[i];
+                if (ter != null)
+                {
+                    ter.drawHeightmap = sv.TerrainPrevHeightmap[i];
+                    ter.drawTreesAndFoliage = sv.TerrainPrevTrees[i];
                 }
             }
 
@@ -453,6 +480,13 @@ namespace SlimeRancherMP.Game.Sync
                 Region r = tracked[i];
                 if (r == null || r.setId != setId)
                 {
+                    if (r != null && !isHibernate)
+                    {
+                        if (DecrementRemoteProxyRef(r) <= 0)
+                        {
+                            RestoreRegionVisuals(r, true);
+                        }
+                    }
                     tracked.RemoveAt(i);
                     continue;
                 }
@@ -466,7 +500,7 @@ namespace SlimeRancherMP.Game.Sync
                     {
                         if (DecrementRemoteProxyRef(r) <= 0)
                         {
-                            RestoreRegionVisuals(r, false);
+                            RestoreRegionVisuals(r, true);
                         }
                         r.RemoveNonProxiedReference();
                     }
@@ -514,7 +548,7 @@ namespace SlimeRancherMP.Game.Sync
                 {
                     if (DecrementRemoteProxyRef(r) <= 0)
                     {
-                        RestoreRegionVisuals(r, false);
+                        RestoreRegionVisuals(r, true);
                     }
                     r.RemoveNonProxiedReference();
                 }

@@ -103,7 +103,11 @@ namespace SlimeRancherMP.Core
                 {
                     _members[i].PeerId = peerId;
                     _members[i].Name = name;
-                    if (joinSeq > 0) _members[i].JoinSeq = joinSeq;
+                    if (joinSeq > 0)
+                    {
+                        _members[i].JoinSeq = joinSeq;
+                        if (joinSeq >= NextJoinSeq) NextJoinSeq = joinSeq + 1;
+                    }
                     SortMembers();
                     return;
                 }
@@ -114,6 +118,7 @@ namespace SlimeRancherMP.Core
             m.PlayerUuid = playerUuid;
             m.Name = name;
             m.JoinSeq = joinSeq > 0 ? joinSeq : NextJoinSeq++;
+            if (m.JoinSeq >= NextJoinSeq) NextJoinSeq = m.JoinSeq + 1;
             _members.Add(m);
             SortMembers();
         }
@@ -195,6 +200,10 @@ namespace SlimeRancherMP.Core
             {
                 AuthorityPlayerUuid = newAuthorityUuid;
                 _isTransportClient = (AuthorityPlayerUuid != SessionIdentity.LocalPlayerUuid);
+                if (SessionIdentity.CurrentWorld != null)
+                {
+                    SessionIdentity.CurrentWorld.LastHostPlayerUuid = AuthorityPlayerUuid;
+                }
             }
         }
 
@@ -223,6 +232,7 @@ namespace SlimeRancherMP.Core
             LocalJoinSeq = 0;
             NextJoinSeq = 1;
             _members.Clear();
+            SessionIdentity.ResetSessionWorld();
         }
 
         private static void SortMembers()

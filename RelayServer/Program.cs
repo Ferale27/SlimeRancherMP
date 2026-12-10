@@ -184,78 +184,126 @@ namespace SlimeRancherMP.RelayServer
             }
         }
 
+        private static bool TryReadSafeString(NetPacketReader reader, out string value)
+        {
+            value = string.Empty;
+            if (reader.AvailableBytes < 2) return false;
+            try
+            {
+                value = reader.GetString();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsValidDeliveryMethod(byte raw, out DeliveryMethod dm)
+        {
+            switch ((DeliveryMethod)raw)
+            {
+                case DeliveryMethod.Unreliable:
+                case DeliveryMethod.ReliableUnordered:
+                case DeliveryMethod.Sequenced:
+                case DeliveryMethod.ReliableOrdered:
+                case DeliveryMethod.ReliableSequenced:
+                    dm = (DeliveryMethod)raw;
+                    return true;
+                default:
+                    dm = DeliveryMethod.ReliableOrdered;
+                    return false;
+            }
+        }
+
         private static void OnNetworkReceive(NetPeer peer, NetPacketReader reader, byte channelNumber, DeliveryMethod deliveryMethod)
         {
-            if (reader.AvailableBytes < 1) return;
-            byte msgType = reader.GetByte();
-
-            switch (msgType)
+            try
             {
-                case RelayProtocol.MsgCreateRoom:
-                    {
-                        string requested = reader.AvailableBytes > 0 ? reader.GetString() : "";
-                        HandleCreateRoom(peer, requested);
-                    }
-                    break;
+                if (reader.AvailableBytes < 1) return;
+                byte msgType = reader.GetByte();
 
-                case RelayProtocol.MsgJoinRoom:
-                    {
-                        string code = reader.GetString();
-                        HandleJoinRoom(peer, code);
-                    }
-                    break;
-
-                case RelayProtocol.MsgActivateRelay:
-                    {
-                        string code = reader.GetString();
-                        HandleActivateRelay(peer, code);
-                    }
-                    break;
-
-                case RelayProtocol.MsgRelayDataToHost:
-                    HandleRelayDataToHost(peer, reader);
-                    break;
-
-                case RelayProtocol.MsgRelayDataToClient:
-                    HandleRelayDataToClient(peer, reader);
-                    break;
-
-                case RelayProtocol.MsgRelayBroadcastToClients:
-                    HandleRelayBroadcast(peer, reader);
-                    break;
-
-                case RelayProtocol.MsgDisconnectRelayPeer:
-                    {
-                        int clientId = reader.GetInt();
-                        RoomState room;
-                        if (RoomsByHostPeerId.TryGetValue(peer.Id, out room))
+                switch (msgType)
+                {
+                    case RelayProtocol.MsgCreateRoom:
                         {
-                            ClientSession cs;
-                            if (room.ClientsById.TryGetValue(clientId, out cs))
+                            string requested = string.Empty;
+                            if (reader.AvailableBytes >= 2) TryReadSafeString(reader, out requested);
+                            HandleCreateRoom(peer, requested);
+                        }
+                        break;
+
+                    case RelayProtocol.MsgJoinRoom:
+                        {
+                            string code;
+                            if (!TryReadSafeString(reader, out code)) return;
+                            HandleJoinRoom(peer, code);
+                        }
+                        break;
+
+                    case RelayProtocol.MsgActivateRelay:
+                        {
+                            string code;
+                            if (!TryReadSafeString(reader, out code)) return;
+                            HandleActivateRelay(peer, code);
+                        }
+                        break;
+
+                    case RelayProtocol.MsgRelayDataToHost:
+                        HandleRelayDataToHost(peer, reader);
+                        break;
+
+                    case RelayProtocol.MsgRelayDataToClient:
+                        HandleRelayDataToClient(peer, reader);
+                        break;
+
+                    case RelayProtocol.MsgRelayBroadcastToClients:
+                        HandleRelayBroadcast(peer, reader);
+                        break;
+
+                    case RelayProtocol.MsgDisconnectRelayPeer:
+                        {
+                            if (reader.AvailableBytes < 4) return;
+                            int clientId = reader.GetInt();
+                            RoomState room;
+                            if (RoomsByHostPeerId.TryGetValue(peer.Id, out room))
                             {
-                                room.ClientsById.Remove(clientId);
-                                if (cs.Peer != null) _net.DisconnectPeer(cs.Peer);
+                                ClientSession cs;
+                                if (room.ClientsById.TryGetValue(clientId, out cs))
+                                {
+                                    room.ClientsById.Remove(clientId);
+                                    if (cs.Peer != null)
+                                    {
+                                        ClientsByPeerId.Remove(cs.Peer.Id);
+                                        _net.DisconnectPeer(cs.Peer);
+                                    }
+                                }
                             }
                         }
-                    }
-                    break;
+                        break;
 
-                case RelayProtocol.MsgHeartbeat:
-                    {
-                        RoomState room;
-                        if (RoomsByHostPeerId.TryGetValue(peer.Id, out room))
+                    case RelayProtocol.MsgHeartbeat:
                         {
-                            room.LastActivityUtc = DateTime.UtcNow;
+                            RoomState room;
+                            if (RoomsByHostPeerId.TryGetValue(peer.Id, out room))
+                            {
+                                room.LastActivityUtc = DateTime.UtcNow;
+                            }
                         }
-                    }
-                    break;
+                        break;
 
-                case RelayProtocol.MsgClaimRoomHost:
-                    {
-                        string code = reader.AvailableBytes > 0 ? reader.GetString() : "";
-                        HandleClaimRoomHost(peer, code);
-                    }
-                    break;
+                    case RelayProtocol.MsgClaimRoomHost:
+                        {
+                            string code = string.Empty;
+                            if (reader.AvailableBytes >= 2) TryReadSafeString(reader, out code);
+                            HandleClaimRoomHost(peer, code);
+                        }
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[SRMP Relay] Paquete malformado de " + (peer != null ? peer.EndPoint.ToString() : "?") + ": " + ex.Message);
             }
         }
 
@@ -269,18 +317,19 @@ namespace SlimeRancherMP.RelayServer
                 return;
             }
 
-            // Only allow takeover when previous host is gone
+            // Only allow takeover when previous host is gone AND claimant is already an active member of this room
             if (room.HostPeer != null && room.HostPeer != candidatePeer && room.HostPeer.ConnectionState == ConnectionState.Connected)
             {
                 return;
             }
 
             ClientSession cs;
-            if (ClientsByPeerId.TryGetValue(candidatePeer.Id, out cs))
+            if (!ClientsByPeerId.TryGetValue(candidatePeer.Id, out cs) || !string.Equals(cs.RoomCode, room.Code, StringComparison.Ordinal))
             {
-                ClientsByPeerId.Remove(candidatePeer.Id);
-                room.ClientsById.Remove(cs.ClientId);
+                return;
             }
+            ClientsByPeerId.Remove(candidatePeer.Id);
+            room.ClientsById.Remove(cs.ClientId);
 
             room.HostPeer = candidatePeer;
             room.HostInternal = null;
@@ -318,6 +367,25 @@ namespace SlimeRancherMP.RelayServer
             {
                 RoomsByCode.Remove(existing.Code);
                 RoomsByHostPeerId.Remove(hostPeer.Id);
+                foreach (KeyValuePair<int, ClientSession> kv in existing.ClientsById)
+                {
+                    if (kv.Value != null && kv.Value.Peer != null)
+                    {
+                        ClientsByPeerId.Remove(kv.Value.Peer.Id);
+                    }
+                }
+                existing.ClientsById.Clear();
+            }
+
+            ClientSession prevClient;
+            if (ClientsByPeerId.TryGetValue(hostPeer.Id, out prevClient))
+            {
+                ClientsByPeerId.Remove(hostPeer.Id);
+                RoomState prevRoom;
+                if (RoomsByCode.TryGetValue(prevClient.RoomCode, out prevRoom))
+                {
+                    prevRoom.ClientsById.Remove(prevClient.ClientId);
+                }
             }
 
             string code = GenerateCode(requested);
@@ -341,13 +409,24 @@ namespace SlimeRancherMP.RelayServer
         {
             string norm = (code ?? "").Trim().ToUpperInvariant();
             RoomState room;
-            if (string.IsNullOrEmpty(norm) || !RoomsByCode.TryGetValue(norm, out room))
+            if (string.IsNullOrEmpty(norm) || !RoomsByCode.TryGetValue(norm, out room) || room.HostPeer == null)
             {
                 NetDataWriter err = new NetDataWriter();
                 err.Put(RelayProtocol.MsgJoinError);
-                err.Put("Sala no encontrada: " + norm);
+                err.Put("Sala no encontrada o sin Host activo: " + norm);
                 clientPeer.Send(err, DeliveryMethod.ReliableOrdered);
                 return;
+            }
+
+            ClientSession prevCs;
+            if (ClientsByPeerId.TryGetValue(clientPeer.Id, out prevCs))
+            {
+                ClientsByPeerId.Remove(clientPeer.Id);
+                RoomState prevRoom;
+                if (RoomsByCode.TryGetValue(prevCs.RoomCode, out prevRoom))
+                {
+                    prevRoom.ClientsById.Remove(prevCs.ClientId);
+                }
             }
 
             int clientId = room.NextClientId++;
@@ -409,7 +488,8 @@ namespace SlimeRancherMP.RelayServer
             if (!RoomsByCode.TryGetValue(cs.RoomCode, out room) || room.HostPeer == null) return;
             if (reader.AvailableBytes < 2) return;
 
-            DeliveryMethod dm = (DeliveryMethod)reader.GetByte();
+            DeliveryMethod dm;
+            if (!IsValidDeliveryMethod(reader.GetByte(), out dm)) return;
             byte[] data = reader.GetRemainingBytes();
             dm = ClampDeliveryForSize(room.HostPeer, dm, 6, data.Length);
 
@@ -427,7 +507,8 @@ namespace SlimeRancherMP.RelayServer
             if (reader.AvailableBytes < 6) return;
 
             int targetClientId = reader.GetInt();
-            DeliveryMethod dm = (DeliveryMethod)reader.GetByte();
+            DeliveryMethod dm;
+            if (!IsValidDeliveryMethod(reader.GetByte(), out dm)) return;
             byte[] data = reader.GetRemainingBytes();
 
             ClientSession cs;
@@ -447,7 +528,8 @@ namespace SlimeRancherMP.RelayServer
             if (!RoomsByHostPeerId.TryGetValue(hostPeer.Id, out room)) return;
             if (reader.AvailableBytes < 2) return;
 
-            DeliveryMethod dm = (DeliveryMethod)reader.GetByte();
+            DeliveryMethod dm;
+            if (!IsValidDeliveryMethod(reader.GetByte(), out dm)) return;
             byte[] data = reader.GetRemainingBytes();
 
             foreach (KeyValuePair<int, ClientSession> kv in room.ClientsById)
@@ -612,9 +694,17 @@ namespace SlimeRancherMP.RelayServer
                     HttpListenerContext ctx = _cloudListener.GetContext();
                     ThreadPool.QueueUserWorkItem(HandleCloudRequest, ctx);
                 }
-                catch
+                catch (HttpListenerException)
                 {
                     break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[SRMP Cloud] Error en CloudHttpLoop: " + ex.Message);
                 }
             }
         }
@@ -622,8 +712,9 @@ namespace SlimeRancherMP.RelayServer
         private static string SanitizeWorldId(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return string.Empty;
-            StringBuilder sb = new StringBuilder(raw.Length);
-            for (int i = 0; i < raw.Length; i++)
+            int maxLen = Math.Min(raw.Length, 64);
+            StringBuilder sb = new StringBuilder(maxLen);
+            for (int i = 0; i < maxLen; i++)
             {
                 char c = raw[i];
                 if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
@@ -652,7 +743,7 @@ namespace SlimeRancherMP.RelayServer
 
                 string action = segs[0].ToLowerInvariant();
                 string worldId = SanitizeWorldId(segs[1]);
-                string token = req.Headers["X-SRMP-World-Token"] ?? string.Empty;
+                string token = (req.Headers["X-SRMP-World-Token"] ?? string.Empty).Replace("|", "").Trim();
                 if (string.IsNullOrEmpty(worldId) || string.IsNullOrEmpty(token))
                 {
                     resp.StatusCode = 400;
@@ -662,22 +753,23 @@ namespace SlimeRancherMP.RelayServer
                 string bundlePath = Path.Combine(_cloudDir, worldId + ".bundle");
                 string metaPath = Path.Combine(_cloudDir, worldId + ".meta");
 
-                lock (CloudLock)
+                if (action == "latest" && string.Equals(req.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
                 {
-                    string storedToken = null;
+                    byte[] data = null;
                     int storedVersion = 0;
-                    if (File.Exists(metaPath))
+                    lock (CloudLock)
                     {
-                        string[] parts = File.ReadAllText(metaPath, Encoding.UTF8).Split('|');
-                        if (parts.Length >= 2)
+                        string storedToken = null;
+                        if (File.Exists(metaPath))
                         {
-                            storedToken = parts[0];
-                            int.TryParse(parts[1], out storedVersion);
+                            string[] parts = File.ReadAllText(metaPath, Encoding.UTF8).Split('|');
+                            if (parts.Length >= 2)
+                            {
+                                storedToken = parts[0];
+                                int.TryParse(parts[1], out storedVersion);
+                            }
                         }
-                    }
 
-                    if (action == "latest" && string.Equals(req.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
-                    {
                         if (!File.Exists(bundlePath) || string.IsNullOrEmpty(storedToken))
                         {
                             resp.StatusCode = 404;
@@ -688,28 +780,89 @@ namespace SlimeRancherMP.RelayServer
                             resp.StatusCode = 403;
                             return;
                         }
-                        byte[] data = File.ReadAllBytes(bundlePath);
-                        resp.StatusCode = 200;
-                        resp.Headers["X-SRMP-Save-Version"] = storedVersion.ToString();
-                        resp.ContentType = "application/octet-stream";
-                        resp.ContentLength64 = data.Length;
-                        resp.OutputStream.Write(data, 0, data.Length);
-                        return;
+                        data = File.ReadAllBytes(bundlePath);
                     }
 
-                    if (action == "upload" && string.Equals(req.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                    // Write HTTP response OUTSIDE CloudLock so slow clients never block other cloud requests
+                    resp.StatusCode = 200;
+                    resp.Headers["X-SRMP-Save-Version"] = storedVersion.ToString();
+                    resp.ContentType = "application/octet-stream";
+                    resp.ContentLength64 = data.Length;
+                    resp.OutputStream.Write(data, 0, data.Length);
+                    return;
+                }
+
+                if (action == "upload" && string.Equals(req.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    int baseVer = 0;
+                    int newVer = 1;
+                    int.TryParse(req.Headers["X-SRMP-Base-Version"] ?? "0", out baseVer);
+                    int.TryParse(req.Headers["X-SRMP-New-Version"] ?? "1", out newVer);
+
+                    // Pre-check auth & version before reading body
+                    lock (CloudLock)
                     {
+                        if (File.Exists(metaPath))
+                        {
+                            string[] parts = File.ReadAllText(metaPath, Encoding.UTF8).Split('|');
+                            if (parts.Length >= 2)
+                            {
+                                string preToken = parts[0];
+                                int preVer = 0;
+                                int.TryParse(parts[1], out preVer);
+                                if (!string.IsNullOrEmpty(preToken) && !string.Equals(preToken, token, StringComparison.Ordinal))
+                                {
+                                    resp.StatusCode = 403;
+                                    return;
+                                }
+                                if (preVer > 0 && preVer > baseVer)
+                                {
+                                    resp.StatusCode = 409;
+                                    resp.Headers["X-SRMP-Save-Version"] = preVer.ToString();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // Read HTTP request body OUTSIDE CloudLock
+                    byte[] body;
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, n);
+                            if (ms.Length > 24 * 1024 * 1024)
+                            {
+                                resp.StatusCode = 413;
+                                return;
+                            }
+                        }
+                        body = ms.ToArray();
+                    }
+
+                    int finalVer;
+                    lock (CloudLock)
+                    {
+                        string storedToken = null;
+                        int storedVersion = 0;
+                        if (File.Exists(metaPath))
+                        {
+                            string[] parts = File.ReadAllText(metaPath, Encoding.UTF8).Split('|');
+                            if (parts.Length >= 2)
+                            {
+                                storedToken = parts[0];
+                                int.TryParse(parts[1], out storedVersion);
+                            }
+                        }
+
                         if (!string.IsNullOrEmpty(storedToken) && !string.Equals(storedToken, token, StringComparison.Ordinal))
                         {
                             resp.StatusCode = 403;
                             return;
                         }
-
-                        int baseVer = 0;
-                        int newVer = 1;
-                        int.TryParse(req.Headers["X-SRMP-Base-Version"] ?? "0", out baseVer);
-                        int.TryParse(req.Headers["X-SRMP-New-Version"] ?? "1", out newVer);
-
                         if (storedVersion > 0 && storedVersion > baseVer)
                         {
                             resp.StatusCode = 409;
@@ -717,35 +870,22 @@ namespace SlimeRancherMP.RelayServer
                             return;
                         }
 
-                        byte[] body;
-                        using (MemoryStream ms = new MemoryStream())
-                        {
-                            byte[] buf = new byte[8192];
-                            int n;
-                            while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
-                            {
-                                ms.Write(buf, 0, n);
-                                if (ms.Length > 24 * 1024 * 1024)
-                                {
-                                    resp.StatusCode = 413;
-                                    return;
-                                }
-                            }
-                            body = ms.ToArray();
-                        }
-
-                        int finalVer = Math.Max(newVer, storedVersion + 1);
-                        string tmpPath = bundlePath + ".tmp";
+                        finalVer = Math.Max(newVer, storedVersion + 1);
+                        string tmpPath = bundlePath + ".tmp." + Guid.NewGuid().ToString("N");
                         File.WriteAllBytes(tmpPath, body);
-                        if (File.Exists(bundlePath)) File.Delete(bundlePath);
-                        File.Move(tmpPath, bundlePath);
-                        File.WriteAllText(metaPath, token + "|" + finalVer, Encoding.UTF8);
+                        if (File.Exists(bundlePath)) File.Replace(tmpPath, bundlePath, null);
+                        else File.Move(tmpPath, bundlePath);
 
-                        resp.StatusCode = 200;
-                        resp.Headers["X-SRMP-Save-Version"] = finalVer.ToString();
-                        Console.WriteLine("[SRMP Cloud] Mundo " + worldId + " guardado v" + finalVer + " (" + (body.Length / 1024) + " KB)");
-                        return;
+                        string tmpMeta = metaPath + ".tmp." + Guid.NewGuid().ToString("N");
+                        File.WriteAllText(tmpMeta, token + "|" + finalVer, Encoding.UTF8);
+                        if (File.Exists(metaPath)) File.Replace(tmpMeta, metaPath, null);
+                        else File.Move(tmpMeta, metaPath);
                     }
+
+                    resp.StatusCode = 200;
+                    resp.Headers["X-SRMP-Save-Version"] = finalVer.ToString();
+                    Console.WriteLine("[SRMP Cloud] Mundo " + worldId + " guardado v" + finalVer + " (" + (body.Length / 1024) + " KB)");
+                    return;
                 }
 
                 resp.StatusCode = 404;

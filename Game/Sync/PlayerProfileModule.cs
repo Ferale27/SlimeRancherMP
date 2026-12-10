@@ -331,15 +331,25 @@ namespace SlimeRancherMP.Game.Sync
             }
         }
 
-        public bool HandlePacket(PacketType type, PacketReader pr)
+        public bool HandlePacket(PacketType type, int senderPeerId, PacketReader pr)
         {
             if (type != PacketType.PlayerProfileSync) return false;
 
             PlayerProfileData profile = ReadProfile(pr);
-            if (string.IsNullOrEmpty(profile.PlayerUuid)) return true;
+            if (profile == null || string.IsNullOrEmpty(profile.PlayerUuid)) return true;
 
             if (SessionAuthority.IsLocalAuthority)
             {
+                // Verify senderPeerId actually owns profile.PlayerUuid (prevents cross-player profile spoofing)
+                NetworkManager net = NetworkManager.Instance;
+                if (net != null)
+                {
+                    RemotePlayerInfo senderInfo = net.FindPlayerByPeerId(senderPeerId);
+                    if (senderInfo == null || !string.Equals(senderInfo.PlayerUuid, profile.PlayerUuid, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
                 _profilesByUuid[profile.PlayerUuid] = profile;
                 _dirty = true;
             }
@@ -502,6 +512,7 @@ namespace SlimeRancherMP.Game.Sync
             data.Position = pr.ReadVector3();
 
             int slotCount = pr.ReadInt32();
+            if (slotCount < 0 || slotCount > 32) return null;
             data.SlotIds = new int[slotCount];
             data.SlotCounts = new int[slotCount];
             for (int i = 0; i < slotCount; i++)
@@ -511,6 +522,7 @@ namespace SlimeRancherMP.Game.Sync
             }
 
             int upCount = pr.ReadInt32();
+            if (upCount < 0 || upCount > 128) return null;
             for (int i = 0; i < upCount; i++)
             {
                 data.Upgrades.Add((PlayerState.Upgrade)pr.ReadInt32());

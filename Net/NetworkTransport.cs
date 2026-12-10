@@ -19,7 +19,9 @@ namespace SlimeRancherMP.Net
             public TcpClient Client;
             public NetworkStream Stream;
             public readonly object WriteLock = new object();
-            public volatile bool Closed;
+            private int _closedFlag;
+            public bool Closed { get { return Interlocked.CompareExchange(ref _closedFlag, 0, 0) != 0; } }
+            public bool TryMarkClosed() { return Interlocked.Exchange(ref _closedFlag, 1) == 0; }
         }
 
         private readonly object _eventLock = new object();
@@ -86,8 +88,7 @@ namespace SlimeRancherMP.Net
                 {
                     PeerId = 0,
                     Client = client,
-                    Stream = client.GetStream(),
-                    Closed = false
+                    Stream = client.GetStream()
                 };
 
                 Role = NetworkRole.Client;
@@ -220,8 +221,7 @@ namespace SlimeRancherMP.Net
                     {
                         PeerId = peerId,
                         Client = client,
-                        Stream = client.GetStream(),
-                        Closed = false
+                        Stream = client.GetStream()
                     };
 
                     lock (_peersLock)
@@ -351,7 +351,7 @@ namespace SlimeRancherMP.Net
 
         private void HandleDisconnect(PeerConnection conn, bool isHostPeer)
         {
-            if (conn.Closed) return;
+            if (conn == null || !conn.TryMarkClosed()) return;
             CloseConnection(conn);
 
             if (isHostPeer)
@@ -387,7 +387,7 @@ namespace SlimeRancherMP.Net
 
         private static void CloseConnection(PeerConnection conn)
         {
-            conn.Closed = true;
+            conn.TryMarkClosed();
             try { if (conn.Stream != null) conn.Stream.Close(); } catch { }
             try { if (conn.Client != null) conn.Client.Close(); } catch { }
         }

@@ -324,6 +324,7 @@ namespace SlimeRancherMP.Game.Sync
                     {
                         int day = pr.ReadInt32();
                         int n = pr.ReadInt32();
+                        if (n < 0 || n > 512) return true;
                         Dictionary<Identifiable.Id, float> sat = new Dictionary<Identifiable.Id, float>(n);
                         for (int i = 0; i < n; i++)
                         {
@@ -342,6 +343,7 @@ namespace SlimeRancherMP.Game.Sync
                         string plotId = pr.ReadString();
                         SiloStorage.StorageType st = (SiloStorage.StorageType)pr.ReadInt32();
                         int numSlots = pr.ReadInt32();
+                        if (numSlots < 0 || numSlots > 64) return true;
                         int[] ids = new int[numSlots];
                         int[] counts = new int[numSlots];
                         for (int i = 0; i < numSlots; i++)
@@ -485,27 +487,38 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld() || GameContext.Instance == null || GameContext.Instance.LookupDirector == null) return;
             LandPlotLocation loc = SceneRegistry.GetPlotLocation(instanceId, plotId);
-            if (loc == null) return;
-
-            LandPlot oldPlot = loc.GetComponentInChildren<LandPlot>();
-            if (oldPlot != null && oldPlot.typeId == plotType) return;
-
-            GameObject prefab = GameContext.Instance.LookupDirector.GetPlotPrefab(plotType);
-            if (oldPlot == null || prefab == null) return;
-
-            WorldSyncController.BeginApplyingRemote();
-            try
+            if (loc != null)
             {
-                loc.Replace(oldPlot, prefab);
-                SceneRegistry.RefreshPlotDynamicChildren(instanceId);
+                LandPlot oldPlot = loc.GetComponentInChildren<LandPlot>(true);
+                if (oldPlot != null && oldPlot.typeId == plotType) return;
+
+                GameObject prefab = GameContext.Instance.LookupDirector.GetPlotPrefab(plotType);
+                if (oldPlot != null && prefab != null)
+                {
+                    WorldSyncController.BeginApplyingRemote();
+                    try
+                    {
+                        loc.Replace(oldPlot, prefab);
+                        SceneRegistry.RefreshPlotDynamicChildren(instanceId);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning("[SRMP] Error replicando plot " + plotId + ": " + ex.Message);
+                    }
+                    finally
+                    {
+                        WorldSyncController.EndApplyingRemote();
+                    }
+                    return;
+                }
             }
-            catch (Exception ex)
+
+            // Model fallback when plot region is proxied/unloaded
+            Dictionary<string, LandPlotModel> allPlots = SceneContext.Instance.GameModel.AllLandPlots();
+            LandPlotModel lpm;
+            if (allPlots != null && allPlots.TryGetValue(plotId, out lpm) && lpm != null)
             {
-                Plugin.Log.LogWarning("[SRMP] Error replicando plot " + plotId + ": " + ex.Message);
-            }
-            finally
-            {
-                WorldSyncController.EndApplyingRemote();
+                lpm.typeId = plotType;
             }
         }
 
@@ -513,24 +526,35 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld()) return;
             LandPlotLocation loc = SceneRegistry.GetPlotLocation(instanceId, plotId);
-            if (loc == null) return;
-
-            LandPlot plot = loc.GetComponentInChildren<LandPlot>();
-            if (plot == null || plot.HasUpgrade(upgrade)) return;
-
-            WorldSyncController.BeginApplyingRemote();
-            try
+            if (loc != null)
             {
-                plot.AddUpgrade(upgrade);
-                SceneRegistry.RefreshPlotDynamicChildren(instanceId);
+                LandPlot plot = loc.GetComponentInChildren<LandPlot>(true);
+                if (plot != null)
+                {
+                    if (plot.HasUpgrade(upgrade)) return;
+                    WorldSyncController.BeginApplyingRemote();
+                    try
+                    {
+                        plot.AddUpgrade(upgrade);
+                        SceneRegistry.RefreshPlotDynamicChildren(instanceId);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning("[SRMP] Error replicando mejora en plot " + plotId + ": " + ex.Message);
+                    }
+                    finally
+                    {
+                        WorldSyncController.EndApplyingRemote();
+                    }
+                    return;
+                }
             }
-            catch (Exception ex)
+
+            Dictionary<string, LandPlotModel> allPlots = SceneContext.Instance.GameModel.AllLandPlots();
+            LandPlotModel lpm;
+            if (allPlots != null && allPlots.TryGetValue(plotId, out lpm) && lpm != null && lpm.upgrades != null)
             {
-                Plugin.Log.LogWarning("[SRMP] Error replicando mejora en plot " + plotId + ": " + ex.Message);
-            }
-            finally
-            {
-                WorldSyncController.EndApplyingRemote();
+                lpm.upgrades.Add(upgrade);
             }
         }
 
@@ -542,7 +566,7 @@ namespace SlimeRancherMP.Game.Sync
 
             if (cropId == Identifiable.Id.NONE)
             {
-                LandPlot plot = loc.GetComponentInChildren<LandPlot>();
+                LandPlot plot = loc.GetComponentInChildren<LandPlot>(true);
                 if (plot == null || !plot.HasAttached()) return;
                 WorldSyncController.BeginApplyingRemote();
                 try
@@ -560,7 +584,7 @@ namespace SlimeRancherMP.Game.Sync
                 return;
             }
 
-            GardenCatcher catcher = loc.GetComponentInChildren<GardenCatcher>();
+            GardenCatcher catcher = loc.GetComponentInChildren<GardenCatcher>(true);
             if (catcher == null) return;
 
             WorldSyncController.BeginApplyingRemote();
@@ -762,11 +786,21 @@ namespace SlimeRancherMP.Game.Sync
         {
             if (!WorldSyncController.IsInWorld() || string.IsNullOrEmpty(siteId)) return;
             GadgetSite sceneSite = SceneRegistry.GetGadgetSite(instanceId, siteId);
-            if (sceneSite == null) return;
-            GameObject attached = sceneSite.GetAttached();
-            if (attached != null)
+            if (sceneSite != null)
             {
-                attached.transform.rotation = rot;
+                GameObject attached = sceneSite.GetAttached();
+                if (attached != null)
+                {
+                    attached.transform.rotation = rot;
+                    return;
+                }
+            }
+
+            Dictionary<string, GadgetSiteModel> allSites = SceneContext.Instance.GameModel.AllGadgetSites();
+            GadgetSiteModel siteModel;
+            if (allSites != null && allSites.TryGetValue(siteId, out siteModel) && siteModel != null && siteModel.HasAttached() && siteModel.attached != null && siteModel.attached.transform != null)
+            {
+                siteModel.attached.transform.rotation = rot;
             }
         }
 

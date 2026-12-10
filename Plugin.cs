@@ -19,7 +19,7 @@ namespace SlimeRancherMP
     {
         public const string PluginGuid = "com.ferale.slimeranchermp";
         public const string PluginName = "SlimeRancherMP";
-        public const string PluginVersion = "0.4.0";
+        public const string PluginVersion = "0.4.1";
 
         private static bool _resolverRegistered;
         private static Assembly _liteNetLibAsm;
@@ -165,18 +165,9 @@ namespace SlimeRancherMP
             }
 
             DevClientUuid = Config.Bind("Dev", "DevClientUUID", "", "UUID separado para instancias -srmp-client en el mismo PC.");
-            bool isDevClient = false;
-            string[] args = Environment.GetCommandLineArgs();
-            for (int i = 0; i < args.Length; i++)
-            {
-                if (string.Equals(args[i], "-srmp-client", StringComparison.OrdinalIgnoreCase))
-                {
-                    isDevClient = true;
-                    break;
-                }
-            }
+            ParseCommandLineArgs();
 
-            if (isDevClient)
+            if (AutoRole == AutoLaunchRole.Client)
             {
                 if (string.IsNullOrEmpty(DevClientUuid.Value) || DevClientUuid.Value == PlayerUuid.Value)
                 {
@@ -193,12 +184,12 @@ namespace SlimeRancherMP
             PlayerName = Config.Bind("Player", "PlayerName", "Beatrix", "Nombre visible para otros jugadores.");
             DefaultIp = Config.Bind("Network", "DefaultIp", "127.0.0.1", "IP por defecto al conectar como cliente.");
             DefaultPort = Config.Bind("Network", "DefaultPort", 27015, "Puerto usado para host/cliente.");
-            TransportMode = Config.Bind("Network", "TransportMode", "STEAM", "Transporte por defecto: STEAM (P2P/Lobbies nativos), UDP (LiteNetLib) o TCP (LAN clasico).");
+            TransportMode = Config.Bind("Network", "TransportMode", "EOS", "Transporte por defecto: EOS (Online gratis cross-platform), STEAM (P2P nativo), UDP (P2P/LAN) o TCP.");
             RelayHost = Config.Bind("Network", "RelayHost", "127.0.0.1", "IP o dominio del servidor de salas online (NAT Punchthrough / Relay).");
             RelayPort = Config.Bind("Network", "RelayPort", 27016, "Puerto UDP del servidor de salas online.");
             CloudSyncUrl = Config.Bind("Cloud", "CloudSyncUrl", "http://127.0.0.1:27017", "URL base opcional del servidor de sincronizacion en la nube (GET /latest/{WorldUUID}, POST /upload/{WorldUUID}).");
             CloudSyncDefaultEnabled = Config.Bind("Cloud", "CloudSyncDefaultEnabled", false, "Activar sincronizacion en la nube por defecto al crear un mundo nuevo.");
-            TickRateHz = Config.Bind("Network", "TickRateHz", 20, "Frecuencia de envio de posicion del jugador (5-60 Hz).");
+            TickRateHz = Config.Bind("Network", "TickRateHz", 20, new ConfigDescription("Frecuencia de envio de posicion del jugador (5-60 Hz).", new AcceptableValueRange<int>(5, 60)));
 
             SyncTime = Config.Bind("Sync", "SyncTime", true, "Sincronizar la hora del mundo desde el host.");
             SharedMoney = Config.Bind("Sync", "SharedMoney", true, "Compartir Newbucks entre los jugadores.");
@@ -207,8 +198,6 @@ namespace SlimeRancherMP
 
             ShowHud = Config.Bind("UI", "ShowHud", true, "Mostrar el HUD compacto de estado multiplayer.");
             RunInBackground = Config.Bind("General", "RunInBackground", true, "Mantener el juego ejecutandose aunque la ventana pierda el foco.");
-
-            ParseCommandLineArgs();
 
             if (RunInBackground.Value)
             {
@@ -294,12 +283,40 @@ namespace SlimeRancherMP
         {
             if (_harmony != null)
             {
-                _harmony.UnpatchSelf();
+                try { _harmony.UnpatchSelf(); }
+                catch (Exception ex) { if (Log != null) Log.LogWarning("[SRMP] Error al desparchear Harmony: " + ex.Message); }
+                _harmony = null;
             }
+
+            if (NetworkManager.Instance != null)
+            {
+                try { NetworkManager.Instance.Shutdown(); }
+                catch (Exception ex) { if (Log != null) Log.LogWarning("[SRMP] Error en Shutdown al descargar plugin: " + ex.Message); }
+            }
+
+            if (WorldSyncController.Instance != null)
+            {
+                try { WorldSyncController.Instance.ResetSyncState(); }
+                catch (Exception ex) { if (Log != null) Log.LogWarning("[SRMP] Error en ResetSyncState al descargar plugin: " + ex.Message); }
+            }
+
+            MultiplayerUI.ResetStaticState();
+            SessionAuthority.Reset();
+            SceneRegistry.Invalidate();
+
+            if (_resolverRegistered)
+            {
+                AppDomain.CurrentDomain.AssemblyResolve -= ResolveEmbeddedAssembly;
+                _resolverRegistered = false;
+            }
+
             if (_rootObj != null)
             {
-                Destroy(_rootObj);
+                DestroyImmediate(_rootObj);
+                _rootObj = null;
             }
+
+            if (Instance == this) Instance = null;
         }
     }
 }

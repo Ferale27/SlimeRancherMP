@@ -65,7 +65,9 @@ namespace SlimeRancherMP.Game
         private ResourceCycle _rc;
         private SlimeAppearanceApplicator _appearanceApp;
         private SlimeFeral _slimeFeral;
+        private Identifiable _identifiable;
         private byte _lastAppliedSlimeState = 255;
+        private bool _detachedResourceJoint;
 
         private void Awake()
         {
@@ -79,6 +81,7 @@ namespace SlimeRancherMP.Game
             _rc = GetComponent<ResourceCycle>();
             _appearanceApp = GetComponent<SlimeAppearanceApplicator>();
             _slimeFeral = GetComponent<SlimeFeral>();
+            _identifiable = GetComponent<Identifiable>();
             _baseScale = transform.localScale;
             if (_baseScale.x <= 0.001f) _baseScale = Vector3.one;
         }
@@ -132,8 +135,19 @@ namespace SlimeRancherMP.Game
 
         public void ApplyRemoteResourceState(byte resState, float scale)
         {
-            if (resState == 255) return;
             if (!gameObject.activeInHierarchy || !enabled) return;
+
+            if (!IsLocallyOwned && scale > 0.01f)
+            {
+                float baseX = _baseScale.x > 0.001f ? _baseScale.x : 1f;
+                Vector3 desiredScale = _baseScale * (scale / baseX);
+                if ((transform.localScale - desiredScale).sqrMagnitude > 0.000025f)
+                {
+                    transform.localScale = desiredScale;
+                }
+            }
+
+            if (resState == 255) return;
 
             // Bit 7 (0x80) indicates packed Slime visual/emotion state (SlimeExpression + Feral + Glitch)
             if ((resState & 0x80) != 0)
@@ -146,13 +160,14 @@ namespace SlimeRancherMP.Game
             if (_vac == null) _vac = GetComponent<Vacuumable>();
             if (_rb == null) _rb = GetComponent<Rigidbody>();
 
-            // Detach any client-side tree branch joint so the puppet tracks Host state cleanly
-            if (_rc != null && !IsLocallyOwned)
+            // Detach any client-side tree branch joint once (or if re-attached) instead of invoking reflection at 15 Hz
+            if (_rc != null && !IsLocallyOwned && (!_detachedResourceJoint || (_vac != null && _vac.isCaptive())))
             {
                 WorldSyncController.BeginApplyingRemote();
                 try
                 {
                     DetachResourceFromJoint(_rc);
+                    _detachedResourceJoint = true;
                 }
                 finally
                 {
@@ -167,12 +182,6 @@ namespace SlimeRancherMP.Game
 
             if (!IsLocallyOwned)
             {
-                if (scale > 0.01f)
-                {
-                    float baseX = _baseScale.x > 0.001f ? _baseScale.x : 1f;
-                    transform.localScale = _baseScale * (scale / baseX);
-                }
-
                 bool isRipeOrEdible = resState != (byte)ResourceCycle.State.UNRIPE;
                 if (_rb != null && isRipeOrEdible && _rb.isKinematic)
                 {
@@ -209,6 +218,18 @@ namespace SlimeRancherMP.Game
 
             SlimeFace.SlimeExpression expr = (SlimeFace.SlimeExpression)(packed & 0x1F);
             bool isFeral = (packed & 0x20) != 0;
+            bool isGlitch = (packed & 0x40) != 0;
+
+            if (_identifiable == null) _identifiable = GetComponent<Identifiable>();
+            if (_identifiable != null && SceneContext.Instance != null && SceneContext.Instance.GameModel != null)
+            {
+                ActorModel am = Sync.ActorSyncModule.SafeGetActorModel(SceneContext.Instance.GameModel, HostActorId);
+                SlimeModel sm = am as SlimeModel;
+                if (sm != null && sm.isGlitch != isGlitch)
+                {
+                    sm.isGlitch = isGlitch;
+                }
+            }
 
             if (_slimeFeral == null) _slimeFeral = GetComponent<SlimeFeral>();
             if (_slimeFeral != null)
@@ -272,6 +293,11 @@ namespace SlimeRancherMP.Game
             }
             else if (!heldOrCaptive && IsLocallyOwned)
             {
+                if (WorldSyncController.IsSuppressingPuppetVacRelease)
+                {
+                    // WeaponVacuum.Expel_Postfix will send the single authoritative release with launch velocity
+                    return;
+                }
                 if (WorldSyncController.Instance != null)
                 {
                     Vector3 vel = _rb != null ? _rb.velocity : Vector3.zero;

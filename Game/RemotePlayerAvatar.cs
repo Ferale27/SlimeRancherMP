@@ -39,10 +39,21 @@ namespace SlimeRancherMP.Game
         private GameObject _cachedShootFxPrefab;
         private bool _usingOfficialModel;
         private float _nextModelRetryTime;
+        private float _nextVacFxRetryTime;
         private bool _pendingShootFx;
         private float _spiralColorVal = 0.5f;
-        private readonly List<Material> _vacColorMats = new List<Material>();
+        private readonly List<Renderer> _vacColorRenderers = new List<Renderer>();
+        private readonly List<Material> _fallbackMaterials = new List<Material>();
+        private MaterialPropertyBlock _vacColorPropBlock;
+        private Camera _cachedMainCam;
+        private CapsuleCollider _triggerCollider;
+        private Rigidbody _kinematicRb;
         private static readonly int PropSpiralColor = Shader.PropertyToID("_SpiralColor");
+        private static readonly int AnimHashActive = Animator.StringToHash("active");
+        private static readonly int AnimHashVacMode = Animator.StringToHash("vacMode");
+        private static readonly int AnimHashHolding = Animator.StringToHash("holding");
+        private static readonly int AnimHashSprinting = Animator.StringToHash("sprinting");
+        private static float _nextBeatrixScanTime;
 
         private Vector3 _modelBaseLocalPos;
         private Quaternion _modelBaseLocalRot = Quaternion.identity;
@@ -162,6 +173,20 @@ namespace SlimeRancherMP.Game
             _modelBaseLocalPos = Vector3.zero;
             _modelBaseLocalRot = Quaternion.identity;
 
+            // Lightweight trigger collider + kinematic rigidbody on IgnoreRaycast layer (2)
+            // so SR1 triggers (GoldSlimeFlee, SpawnerTrigger) detect remote players on Host
+            // without physical pushback or raycast interference.
+            gameObject.layer = 2;
+            _triggerCollider = gameObject.AddComponent<CapsuleCollider>();
+            _triggerCollider.isTrigger = true;
+            _triggerCollider.center = new Vector3(0f, 0.95f, 0f);
+            _triggerCollider.radius = 0.55f;
+            _triggerCollider.height = 1.9f;
+            _kinematicRb = gameObject.AddComponent<Rigidbody>();
+            _kinematicRb.isKinematic = true;
+            _kinematicRb.useGravity = false;
+            _vacColorPropBlock = new MaterialPropertyBlock();
+
             // Floating nameplate above head (adjusted dynamically after scaling)
             GameObject labelObj = new GameObject("Nameplate");
             labelObj.transform.SetParent(transform, false);
@@ -182,6 +207,25 @@ namespace SlimeRancherMP.Game
             }
 
             TryBuildOfficialVacFX();
+        }
+
+        private void OnDestroy()
+        {
+            DestroyFallbackMaterials();
+            _vacColorRenderers.Clear();
+            _vacAnimators.Clear();
+        }
+
+        private void DestroyFallbackMaterials()
+        {
+            for (int i = 0; i < _fallbackMaterials.Count; i++)
+            {
+                if (_fallbackMaterials[i] != null)
+                {
+                    Destroy(_fallbackMaterials[i]);
+                }
+            }
+            _fallbackMaterials.Clear();
         }
 
         private void TryBuildOfficialVacFX()
@@ -336,8 +380,9 @@ namespace SlimeRancherMP.Game
                     return false;
                 }
 
-                // Prevent SkinnedMeshRenderer frustum culling/flickering and collect _SpiralColor materials
-                _vacColorMats.Clear();
+                // Prevent SkinnedMeshRenderer frustum culling/flickering and collect _SpiralColor renderers
+                // using sharedMaterials + MaterialPropertyBlock (zero Material clones / GPU leaks).
+                _vacColorRenderers.Clear();
                 VacColorAnimator[] colorAnims = instance.GetComponentsInChildren<VacColorAnimator>(true);
                 for (int i = 0; i < colorAnims.Length; i++)
                 {
@@ -352,15 +397,19 @@ namespace SlimeRancherMP.Game
                     SkinnedMeshRenderer smr = r as SkinnedMeshRenderer;
                     if (smr != null) smr.updateWhenOffscreen = true;
 
-                    Material[] mats = r.materials;
+                    Material[] sharedMats = r.sharedMaterials;
                     bool hasSpiral = false;
-                    for (int m = 0; m < mats.Length; m++)
+                    for (int m = 0; m < sharedMats.Length; m++)
                     {
-                        if (mats[m] != null && mats[m].HasProperty(PropSpiralColor))
+                        if (sharedMats[m] != null && sharedMats[m].HasProperty(PropSpiralColor))
                         {
-                            _vacColorMats.Add(mats[m]);
                             hasSpiral = true;
+                            break;
                         }
+                    }
+                    if (hasSpiral)
+                    {
+                        _vacColorRenderers.Add(r);
                     }
 
                     if (!_loggedBonesOnce)
@@ -431,6 +480,7 @@ namespace SlimeRancherMP.Game
                 {
                     Destroy(_fallbackRoot);
                     _fallbackRoot = null;
+                    DestroyFallbackMaterials();
                 }
 
                 _usingOfficialModel = true;
@@ -546,6 +596,11 @@ namespace SlimeRancherMP.Game
         private static GameObject FindBeatrixPrefab()
         {
             if (_cachedBeatrixPrefab != null) return _cachedBeatrixPrefab;
+            if (Levels.isSpecial()) return null;
+
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextBeatrixScanTime) return null;
+            _nextBeatrixScanTime = now + 2.0f;
 
             RanchHouseUI[] houseUis = Resources.FindObjectsOfTypeAll<RanchHouseUI>();
             for (int i = 0; i < houseUis.Length; i++)
@@ -619,10 +674,20 @@ namespace SlimeRancherMP.Game
 
         private static Bounds ComputeCombinedBounds(Renderer[] rends)
         {
-            Bounds combined = rends[0].bounds;
-            for (int i = 1; i < rends.Length; i++)
+            Bounds combined = new Bounds();
+            bool hasAny = false;
+            for (int i = 0; i < rends.Length; i++)
             {
-                if (rends[i] != null) combined.Encapsulate(rends[i].bounds);
+                if (rends[i] == null) continue;
+                if (!hasAny)
+                {
+                    combined = rends[i].bounds;
+                    hasAny = true;
+                }
+                else
+                {
+                    combined.Encapsulate(rends[i].bounds);
+                }
             }
             return combined;
         }
@@ -637,7 +702,7 @@ namespace SlimeRancherMP.Game
             }
         }
 
-        private static GameObject CreatePrimitivePart(string name, PrimitiveType primitive, Transform parent, Vector3 localPos, Vector3 localScale, Color color)
+        private GameObject CreatePrimitivePart(string name, PrimitiveType primitive, Transform parent, Vector3 localPos, Vector3 localScale, Color color)
         {
             GameObject go = GameObject.CreatePrimitive(primitive);
             go.name = name;
@@ -657,7 +722,8 @@ namespace SlimeRancherMP.Game
                 {
                     Material mat = new Material(shader);
                     mat.color = color;
-                    rend.material = mat;
+                    rend.sharedMaterial = mat;
+                    _fallbackMaterials.Add(mat);
                 }
             }
             return go;
@@ -685,7 +751,7 @@ namespace SlimeRancherMP.Game
             {
                 _packetVel = Vector3.ClampMagnitude((pos - _targetPos) / dtPkt, 22f);
             }
-            else if (!_hasSnapshot)
+            else
             {
                 _packetVel = Vector3.zero;
             }
@@ -742,8 +808,9 @@ namespace SlimeRancherMP.Game
                 _nextModelRetryTime = now + 2.0f;
                 TryBuildOfficialBeatrix();
             }
-            if ((_vacFxObj == null || _cachedShootFxPrefab == null) && SceneContext.Instance != null && SceneContext.Instance.Player != null)
+            if ((_vacFxObj == null || _cachedShootFxPrefab == null) && now >= _nextVacFxRetryTime && SceneContext.Instance != null && SceneContext.Instance.Player != null)
             {
+                _nextVacFxRetryTime = now + 2.0f;
                 TryBuildOfficialVacFX();
             }
 
@@ -838,10 +905,10 @@ namespace SlimeRancherMP.Game
             {
                 VacAnimatorBinding b = _vacAnimators[i];
                 if (b.Anim == null) continue;
-                if (b.HasActive) b.Anim.SetBool("active", aimActive);
-                if (b.HasVacMode) b.Anim.SetBool("vacMode", isSucking);
-                if (b.HasHolding) b.Anim.SetBool("holding", isHolding);
-                if (b.HasSprinting) b.Anim.SetBool("sprinting", _sprintBlend > 0.5f);
+                if (b.HasActive) b.Anim.SetBool(AnimHashActive, aimActive);
+                if (b.HasVacMode) b.Anim.SetBool(AnimHashVacMode, isSucking);
+                if (b.HasHolding) b.Anim.SetBool(AnimHashHolding, isHolding);
+                if (b.HasSprinting) b.Anim.SetBool(AnimHashSprinting, _sprintBlend > 0.5f);
             }
 
             // Drive interior Vacpack spiral color (_SpiralColor: 0=suck blue, 0.5=idle cyan, 1=shoot orange)
@@ -854,11 +921,15 @@ namespace SlimeRancherMP.Game
             {
                 _spiralColorVal = Mathf.Min(targetSpiral, _spiralColorVal + dt * 3.5f);
             }
-            for (int i = 0; i < _vacColorMats.Count; i++)
+            if (_vacColorPropBlock != null && _vacColorRenderers.Count > 0)
             {
-                if (_vacColorMats[i] != null)
+                for (int i = 0; i < _vacColorRenderers.Count; i++)
                 {
-                    _vacColorMats[i].SetFloat(PropSpiralColor, _spiralColorVal);
+                    Renderer r = _vacColorRenderers[i];
+                    if (r == null) continue;
+                    r.GetPropertyBlock(_vacColorPropBlock);
+                    _vacColorPropBlock.SetFloat(PropSpiralColor, _spiralColorVal);
+                    r.SetPropertyBlock(_vacColorPropBlock);
                 }
             }
 
@@ -911,12 +982,19 @@ namespace SlimeRancherMP.Game
                 _modelRoot.localRotation = Quaternion.Euler(forwardLean + airPitch + landPitch, 0f, bankRoll);
             }
 
-            if (_nameTransform != null && Camera.main != null)
+            if (_nameTransform != null)
             {
-                Vector3 dir = _nameTransform.position - Camera.main.transform.position;
-                if (dir.sqrMagnitude > 0.001f)
+                if (_cachedMainCam == null || !_cachedMainCam.isActiveAndEnabled)
                 {
-                    _nameTransform.rotation = Quaternion.LookRotation(dir);
+                    _cachedMainCam = Camera.main;
+                }
+                if (_cachedMainCam != null)
+                {
+                    Vector3 dir = _nameTransform.position - _cachedMainCam.transform.position;
+                    if (dir.sqrMagnitude > 0.001f)
+                    {
+                        _nameTransform.rotation = Quaternion.LookRotation(dir);
+                    }
                 }
             }
         }

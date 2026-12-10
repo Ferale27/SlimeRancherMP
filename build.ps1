@@ -15,6 +15,13 @@ if (-not (Test-Path $pluginsDir)) {
 }
 
 Copy-Item "$srcDir\lib\LiteNetLib.dll" "$pluginsDir\LiteNetLib.dll" -Force
+$eosNativeSrc = "$srcDir\lib\EOSSDK-Win64-Shipping.dll"
+if (Test-Path $eosNativeSrc) {
+    $eosDst = "$pluginsDir\EOSSDK-Win64-Shipping.dll"
+    if (-not (Test-Path $eosDst) -or ((Get-Item $eosDst).Length -ne (Get-Item $eosNativeSrc).Length)) {
+        try { Copy-Item $eosNativeSrc $eosDst -Force } catch {}
+    }
+}
 
 $refs = @(
     "$bepCore\BepInEx.dll",
@@ -31,6 +38,7 @@ $refs = @(
     "$managedDir\UnityEngine.UIModule.dll",
     "$managedDir\UnityEngine.AnimationModule.dll",
     "$managedDir\UnityEngine.ParticleSystemModule.dll",
+    "$managedDir\UnityEngine.TerrainModule.dll",
     "$srcDir\lib\LiteNetLib.dll"
 )
 

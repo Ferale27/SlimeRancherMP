@@ -53,15 +53,23 @@ namespace SlimeRancherMP.Core
     {
         public const string WorldInstanceId = "World";
 
+        private static string _persistedPlayerUuid = string.Empty;
+        private static string _localInstanceId = WorldInstanceId;
+
         public static string LocalPlayerUuid { get; private set; }
-        public static string LocalInstanceId { get; set; }
+        public static string LocalInstanceId
+        {
+            get { return _localInstanceId; }
+            set { _localInstanceId = NormalizeInstanceId(value); }
+        }
         public static WorldMetadata CurrentWorld { get; set; }
 
         static SessionIdentity()
         {
             LocalPlayerUuid = string.Empty;
-            LocalInstanceId = WorldInstanceId;
-            CurrentWorld = new WorldMetadata();
+            _persistedPlayerUuid = string.Empty;
+            _localInstanceId = WorldInstanceId;
+            CurrentWorld = null;
         }
 
         public static void Initialize(string persistedPlayerUuid)
@@ -74,7 +82,8 @@ namespace SlimeRancherMP.Core
             {
                 LocalPlayerUuid = persistedPlayerUuid;
             }
-            LocalInstanceId = WorldInstanceId;
+            _persistedPlayerUuid = LocalPlayerUuid;
+            _localInstanceId = WorldInstanceId;
         }
 
         public static void SetSessionPlayerUuid(string sessionUuid)
@@ -83,6 +92,21 @@ namespace SlimeRancherMP.Core
             {
                 LocalPlayerUuid = sessionUuid;
             }
+        }
+
+        public static void RestorePersistedPlayerUuid()
+        {
+            if (!string.IsNullOrEmpty(_persistedPlayerUuid))
+            {
+                LocalPlayerUuid = _persistedPlayerUuid;
+            }
+        }
+
+        public static void ResetSessionWorld()
+        {
+            CurrentWorld = null;
+            _localInstanceId = WorldInstanceId;
+            RestorePersistedPlayerUuid();
         }
 
         public static string ShortPlayerId

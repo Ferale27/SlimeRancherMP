@@ -140,29 +140,31 @@ namespace SlimeRancherMP.Net
                 }
                 catch (WebException wex)
                 {
-                    HttpWebResponse errResp = wex.Response as HttpWebResponse;
-                    if (errResp != null && (int)errResp.StatusCode == 409)
+                    using (HttpWebResponse errResp = wex.Response as HttpWebResponse)
                     {
-                        int remoteVer = 0;
-                        string verHdr = errResp.Headers["X-SRMP-Save-Version"];
-                        if (!string.IsNullOrEmpty(verHdr)) int.TryParse(verHdr, out remoteVer);
-                        Complete(new CloudResult
+                        if (errResp != null && (int)errResp.StatusCode == 409)
                         {
-                            IsUpload = true,
-                            Success = false,
-                            Conflict = true,
-                            RemoteVersion = remoteVer,
-                            Message = "Conflicto nube: remoto v" + remoteVer + " > base v" + baseVer
-                        });
-                    }
-                    else
-                    {
-                        Complete(new CloudResult
+                            int remoteVer = 0;
+                            string verHdr = errResp.Headers["X-SRMP-Save-Version"];
+                            if (!string.IsNullOrEmpty(verHdr)) int.TryParse(verHdr, out remoteVer);
+                            Complete(new CloudResult
+                            {
+                                IsUpload = true,
+                                Success = false,
+                                Conflict = true,
+                                RemoteVersion = remoteVer,
+                                Message = "Conflicto nube: remoto v" + remoteVer + " > base v" + baseVer
+                            });
+                        }
+                        else
                         {
-                            IsUpload = true,
-                            Success = false,
-                            Message = "Error subida nube: " + wex.Message
-                        });
+                            Complete(new CloudResult
+                            {
+                                IsUpload = true,
+                                Success = false,
+                                Message = "Error subida nube: " + wex.Message
+                            });
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -216,6 +218,16 @@ namespace SlimeRancherMP.Net
                         while (s != null && (n = s.Read(buf, 0, buf.Length)) > 0)
                         {
                             ms.Write(buf, 0, n);
+                            if (ms.Length > 24 * 1024 * 1024)
+                            {
+                                Complete(new CloudResult
+                                {
+                                    IsUpload = false,
+                                    Success = false,
+                                    Message = "Paquete de nube excede 24 MB."
+                                });
+                                return;
+                            }
                         }
 
                         int ver;
@@ -245,24 +257,26 @@ namespace SlimeRancherMP.Net
                 }
                 catch (WebException wex)
                 {
-                    HttpWebResponse errResp = wex.Response as HttpWebResponse;
-                    if (errResp != null && errResp.StatusCode == HttpStatusCode.NotFound)
+                    using (HttpWebResponse errResp = wex.Response as HttpWebResponse)
                     {
-                        Complete(new CloudResult
+                        if (errResp != null && errResp.StatusCode == HttpStatusCode.NotFound)
                         {
-                            IsUpload = false,
-                            Success = false,
-                            Message = "Sin copia en nube todavia."
-                        });
-                    }
-                    else
-                    {
-                        Complete(new CloudResult
+                            Complete(new CloudResult
+                            {
+                                IsUpload = false,
+                                Success = false,
+                                Message = "Sin copia en nube todavia."
+                            });
+                        }
+                        else
                         {
-                            IsUpload = false,
-                            Success = false,
-                            Message = "Error descarga nube: " + wex.Message
-                        });
+                            Complete(new CloudResult
+                            {
+                                IsUpload = false,
+                                Success = false,
+                                Message = "Error descarga nube: " + wex.Message
+                            });
+                        }
                     }
                 }
                 catch (Exception ex)

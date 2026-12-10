@@ -33,6 +33,9 @@ namespace SlimeRancherMP.Game
 
         public static bool IsClientExpelling { get; set; }
         public static GameObject LastClientExpelledObj { get; set; }
+        public static bool IsSuppressingPuppetVacRelease { get; set; }
+        public static bool IsLocalDeathFastForward { get; set; }
+        public static bool IsSuppressingRemotePodSpawns { get; set; }
         public static string CurrentLocalSaveKey { get; set; }
 
         private readonly ActorSyncModule _actors = new ActorSyncModule();
@@ -313,6 +316,9 @@ namespace SlimeRancherMP.Game
             PendingRemoteSaveBytes = null;
             IsClientExpelling = false;
             LastClientExpelledObj = null;
+            IsSuppressingPuppetVacRelease = false;
+            IsLocalDeathFastForward = false;
+            IsSuppressingRemotePodSpawns = false;
             _actors.Reset();
             _progress.Reset();
             _saves.Reset();
@@ -479,6 +485,9 @@ namespace SlimeRancherMP.Game
             IsClientWorldReady = false;
             IsClientExpelling = false;
             LastClientExpelledObj = null;
+            IsSuppressingPuppetVacRelease = false;
+            IsLocalDeathFastForward = false;
+            IsSuppressingRemotePodSpawns = false;
 
             _actors.PromoteClientActorsToHostAuthority();
             _regions.Reset();
@@ -502,6 +511,11 @@ namespace SlimeRancherMP.Game
         public WorldMetadata LoadHostSidecarForCurrentSave()
         {
             return _profiles.LoadSidecarForSave(CurrentLocalSaveKey);
+        }
+
+        public void ApplyHostProfileIfSwitched(WorldMetadata meta)
+        {
+            _profiles.ApplyHostProfileIfSwitched(meta);
         }
 
         public Vector3 GetInitialSpawnPositionForPeer(string peerUuid)
@@ -632,7 +646,7 @@ namespace SlimeRancherMP.Game
             if (_actors.HandlePacket(type, senderPeerId, pr)) return;
             if (_ranch.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;
             if (_progress.HandlePacket(type, senderPeerId, pr, rawPayload, net)) return;
-            if (_profiles.HandlePacket(type, pr)) return;
+            if (_profiles.HandlePacket(type, senderPeerId, pr)) return;
         }
     }
 }

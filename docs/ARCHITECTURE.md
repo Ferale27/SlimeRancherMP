@@ -23,7 +23,9 @@ SlimeRancherMP/
 ├── Net/
 │   ├── PacketType.cs                  # Enum PacketType (1..49)
 │   ├── NetPacket.cs                   # ProtocolVersion=4, varint, quantized offset, smallest-three quat, PacketWriter pool
-│   ├── ITransport.cs                  # Interfaz de transporte (Steam P2P / LiteNetLib UDP / TCP LAN)
+│   ├── ITransport.cs                  # Interfaz de transporte (EOS / Steam / LiteNetLib UDP / TCP LAN)
+│   ├── EosNative.cs                   # Bindings P/Invoke C# 5.0 contra EOSSDK-Win64-Shipping.dll (v1.20.1.2)
+│   ├── EosTransport.cs                # Transporte EOS anónimo (DeviceID, Lobbies JoinById 6 letras, P2P+Relay)
 │   ├── SteamTransport.cs              # Transporte P2P + Lobbies nativos de Steamworks (AppID 433340, invitaciones y códigos)
 │   ├── NatTraversalHelper.cs          # STUN RFC 5389, UPnP IGD (SSDP/SOAP), IPv6 global y detección de VPN (Radmin/Tailscale/ZeroTier)
 │   ├── LiteNetLibTransport.cs         # Transporte UDP dual-stack IPv6, P2P sin servidor (Hole Punching), NAT punchthrough y relay fallback

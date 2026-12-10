@@ -17,8 +17,12 @@ if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Path "$stageDir\BepInEx\plugins" -Force | Out-Null
 
-# 3. Copy single self-contained plugin DLL
+# 3. Copy self-contained plugin DLL + EOS native runtime DLL
 Copy-Item "$root\SlimeRancherMP.dll" "$stageDir\BepInEx\plugins\SlimeRancherMP.dll" -Force
+$eosNative = "$root\lib\EOSSDK-Win64-Shipping.dll"
+if (Test-Path $eosNative) {
+    Copy-Item $eosNative "$stageDir\BepInEx\plugins\EOSSDK-Win64-Shipping.dll" -Force
+}
 
 # 4. Write 1-click installer script (Instalar-SlimeRancherMP.bat)
 $installerBat = @'
@@ -68,8 +72,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$pluginsDir = Join-Path $gameDir 'BepInEx\plugins';" ^
   "New-Item -ItemType Directory -Path $pluginsDir -Force | Out-Null;" ^
   "Copy-Item $srcDll (Join-Path $pluginsDir 'SlimeRancherMP.dll') -Force;" ^
+  "$eosSrc = Join-Path '%~dp0' 'BepInEx\plugins\EOSSDK-Win64-Shipping.dll';" ^
+  "if (Test-Path $eosSrc) { Copy-Item $eosSrc (Join-Path $pluginsDir 'EOSSDK-Win64-Shipping.dll') -Force };" ^
   "Write-Host '';" ^
-  "Write-Host 'OK: SlimeRancherMP.dll instalado en:' -ForegroundColor Green;" ^
+  "Write-Host 'OK: SlimeRancherMP instalado en:' -ForegroundColor Green;" ^
   "Write-Host ('    ' + (Join-Path $pluginsDir 'SlimeRancherMP.dll'));" ^
   "$hasBep = (Test-Path (Join-Path $gameDir 'winhttp.dll')) -and (Test-Path (Join-Path $gameDir 'BepInEx\core\BepInEx.dll'));" ^
   "if (-not $hasBep) {" ^
@@ -115,29 +121,21 @@ PASO 2: Instalar SlimeRancherMP
 
 PASO 3: Jugar con amigos (pulsa F10 dentro del juego)
 --------------------------------------------------------
-El mod incluye varias opciones GRATUITAS sin servidor propio:
+  A) MODO RECOMENDADO PARA TODOS (PESTANA "Online"):
+     Funciona en Steam, Epic, GOG y Game Pass, atraviesa CGNAT,
+     NO pide cuenta de Epic, NO pide VPN y NO hay que abrir puertos.
+     - Host: entra a tu partida, pulsa F10 -> pestana "Online" -> "Crear Sala".
+       Copia el codigo de 6 letras y pasaselo a tu amigo.
+     - Amigo: en el menu principal, pulsa F10 -> pestana "Online", pega el
+       codigo de 6 letras y pulsa "Unirse".
 
-  A) SI AMBOS JUGAIS EN STEAM (LA MAS FACIL - SALTA CGNAT):
-     - Host: entra a tu partida, pulsa F10 -> pestana "Steam" -> "Crear en Steam".
-       Pulsa "Invitar Amigos de Steam" o copia el Codigo Steam.
-     - Amigo: acepta la invitacion de Steam (o clic derecho en tu amigo ->
-       "Unirse a partida"), o pega el Codigo Steam en F10 -> "Unirse".
+  B) SI AMBOS JUGAIS EN STEAM (PESTANA "Steam"):
+     - Host: pulsa "Crear en Steam" -> "Invitar Amigos de Steam" (Shift+Tab).
+     - Amigo: acepta la invitacion o haz clic derecho en Steam -> "Unirse a partida".
 
-  B) SI ALGUNO NO TIENE STEAM (P2P SIN SERVIDOR - IPv6 / UPnP / STUN):
-     - Host: entra a tu partida, pulsa F10 -> pestana "P2P Directo" -> "Crear Host P2P".
-       Espera 2 segundos, pulsa "Copiar" en "Tu Codigo Host" y pasaselo a tu amigo.
-     - Amigo: en el menu principal, pulsa F10 -> "P2P Directo", pega el codigo
-       y pulsa "Unirse P2P".
-       * Si teneis IPv6, UPnP o VPN, conectara solo al instante.
-       * Si estais en CGNAT Cono, el amigo copia "Tu Respuesta" y se la pasa al
-         Host, que la pega en "Resp. Cliente" y pulsa "Punch".
-
-  C) SI AMBOS TENEIS CGNAT SIMETRICO ESTRICTO Y NO USAIS STEAM:
-     - Instalad Radmin VPN (https://www.radmin-vpn.com/) o Tailscale (ambos gratis)
-       y unios a la misma red privada.
-     - El mod detectara la IP VPN automaticamente en F10 -> "P2P Directo":
-       Host pulsa "Crear Host IP" y pasa la IP detectada; el amigo la pega y
-       pulsa "Unirse por IP".
+  C) P2P DIRECTO SIN SERVICIOS EXTERNOS (PESTANA "P2P Directo"):
+     - Incluye IPv6 directo, UPnP automatico, STUN Hole Punching (codigo SRMP-...)
+       y auto-deteccion de LAN / Radmin VPN / Tailscale.
 
 CONTROLES EN PARTIDA
 --------------------------------------------------------
@@ -164,18 +162,20 @@ $releaseNotes = @'
 
 ---
 
-## Cómo jugar por internet sin pagar servidores (incluso con CGNAT)
+## Cómo jugar por internet sin pagar servidores ni VPN (incluso con CGNAT)
 
 | Caso | Pestaña en `F10` | Cómo conectar |
 | :--- | :--- | :--- |
-| **Ambos jugáis en Steam** *(recomendado, atraviesa 100% CGNAT)* | **Steam** | Host: **Crear en Steam** → **Invitar Amigos de Steam** (o copiar código). Amigo: aceptar invitación o pegar código. |
-| **Sin Steam / Cross-store (IPv6, UPnP o CGNAT Cono)** | **P2P Directo** | Host: **Crear Host P2P** → copiar código `SRMP-...`. Amigo: pegar → **Unirse P2P** (si hay CGNAT Cono, el amigo pasa *Tu Respuesta* al Host → **Punch**). |
-| **Sin Steam + CGNAT Simétrico estricto** | **P2P Directo** | Instala **Radmin VPN** o **Tailscale** (gratis). El mod detecta tu IP VPN automáticamente: Host → **Crear Host IP**, Amigo → pega la IP y pulsa **Unirse por IP**. |
-| **Servidor Relay propio (opcional)** | **Sala Online** | Usa `RelayServer` (puerto UDP `27016`) para salas con código de 6 letras. |
+| **Cualquier copia (Steam, Epic, GOG, Game Pass — atraviesa 100% CGNAT)** *(recomendado)* | **Online** | Host: **Crear Sala** → pasa el código de 6 letras. Amigo: pega el código → **Unirse**. *(Usa EOS DeviceID anónimo: 0 cuentas, 0 Epic Launcher, 0 VPN, 0 puertos).* |
+| **Ambos jugáis en Steam** | **Steam** | Host: **Crear en Steam** → **Invitar Amigos de Steam (`Shift+Tab`)**. Amigo: aceptar invitación o clic derecho → *Unirse a partida*. |
+| **P2P Directo sin servicios externos** | **P2P Directo** | **IPv6**, **UPnP automático**, **STUN Hole Punching** (`SRMP-...`) o **LAN / VPN**. |
+| **Servidor Relay propio / TCP LAN** | **Avanzado** | `RelayServer` propio (puerto `27016`) o `TCP LAN`. |
 
 ---
 
 ## Novedades principales de `v0.4.0`
+
+- **Salas Online Gratuitas Cross-Platform (`EOS DeviceID` + `EOS Lobby` + `EOS P2P`)**: 1 clic con código de 6 letras, **sin cuentas ni launchers extra**, atraviesa el **100% de CGNAT** (incluso doble CGNAT simétrico) con migración de Host automática.
 
 - **Steamworks P2P y Lobbies nativos (`AppID 433340`)**: invitaciones directas desde Steam, unión desde la lista de amigos, códigos Base36, fragmentación P2P para guardados grandes y migración de Host en sala.
 - **P2P Sin Servidor contra CGNAT**: soporte **IPv6 dual-stack**, **UPnP IGD automático**, **STUN RFC 5389** con diagnóstico de NAT (Cono vs Simétrico), **UDP Hole Punching** con códigos `SRMP-...` y auto-detección de **Radmin VPN / Tailscale / ZeroTier**.

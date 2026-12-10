@@ -18,22 +18,17 @@ La simulación es dirigida por una autoridad temporal (`SessionAuthority`) y cad
 
 ---
 
-## Modos de conexión por internet (`F10`) — Sin pagar servidores
+## Modos de conexión por internet (`F10`) — Sin pagar servidores ni VPN
 
-1. **Steam (recomendado si ambos jugáis en Steam — atraviesa 100% CGNAT)**:
-   - Usa los Lobbies y el P2P/Relay nativo de Steamworks del propio Slime Rancher (`AppID 433340`, sin Spacewar ni servidores externos).
-   - Host: entra a tu partida → `F10` → pestaña **Steam** → **Crear en Steam** → **Invitar Amigos de Steam** (o copia el Código Steam).
-   - Amigo: acepta la invitación en Steam (o clic derecho → *Unirse a partida*) o pega el Código Steam en `F10` → **Unirse**.
-2. **P2P Directo Sin Servidor (IPv6 / UPnP / STUN Hole Punching + Auto-VPN)**:
-   - Ideal si alguno juega en **Epic / GOG / Game Pass** o quieres conectar sin Steam y sin servidor propio.
-   - Host: `F10` → pestaña **P2P Directo** → **Crear Host P2P** → espera 2 s (analiza IPv6, UPnP, STUN y VPN) y copia **Tu Código Host (`SRMP-...`)**.
-   - Amigo: en el menú principal, `F10` → **P2P Directo** → pega el código → **Unirse P2P**.
-     - Si tenéis **IPv6 global** (muchas operadoras con CGNAT IPv4 lo incluyen), **UPnP** o **VPN**, conecta directo al instante.
-     - Si estáis bajo **CGNAT tipo Cono**, el cliente copia **Tu Respuesta** y el Host la pega en **Resp. Cliente** → **Punch** para abrir paso UDP directo.
-   - **Si ambos estáis bajo CGNAT Simétrico estricto y no usáis Steam**: instalad **Radmin VPN** o **Tailscale** (gratuitos). El mod detecta automáticamente la IP VPN en la pestaña **P2P Directo** para conectar con **Crear Host IP** / **Unirse por IP**.
-3. **Sala Online (UDP + Código + NAT Punchthrough / Relay propio)**:
-   - Opcional si decides autohospedar `RelayServer\bin\SlimeRancherMP.RelayServer.exe` (puerto UDP `27016`).
-4. **TCP LAN (clásico)**: respaldo fiable por TCP seleccionable en la pestaña **TCP LAN** del menú `F10`.
+1. **Online (recomendado para TODOS — 0 cuentas, 0 VPN, atraviesa 100% CGNAT y funciona en Steam/Epic/GOG)**:
+   - Usa **Epic Online Services (`EOS`)** en modo **DeviceID anónimo** (NO pide cuenta de Epic, NO pide Epic Launcher, NO abre puertos).
+   - Host: entra a tu partida → `F10` → pestaña **Online** → **Crear Sala** → copia el código de 6 letras.
+   - Amigo: en el menú principal → `F10` → pestaña **Online** → pega el código → **Unirse**.
+2. **Steam (si ambos jugáis en Steam)**:
+   - Usa los Lobbies y el P2P/Relay nativo de Steamworks del propio Slime Rancher (`AppID 433340`) con botón **Invitar Amigos de Steam (`Shift+Tab`)** y unión directa desde la lista de amigos.
+3. **P2P Directo Sin Servidor (IPv6 / UPnP / STUN Hole Punching + Auto-VPN)**:
+   - Conecta directamente entre clientes mediante **IPv6 global**, **UPnP automático**, **STUN Hole Punching** (`SRMP-...`) o **IP directa / LAN / Radmin VPN / Tailscale**.
+4. **Avanzado**: `RelayServer` propio (puerto UDP `27016`) y respaldo clásico **TCP LAN**.
 
 ### Controles
 - **`F10`**: Abrir/cerrar menú Multiplayer (conectar, opciones de sincronización, lista de jugadores, botón **TP**, herramientas QA y chat).

@@ -50,6 +50,7 @@ namespace SlimeRancherMP.Net
             public int ReceivedChunks;
             public byte[] Buffer;
             public bool[] Seen;
+            public float CreatedAt;
         }
 
         private readonly EventBasedNetListener _listener = new EventBasedNetListener();
@@ -863,6 +864,16 @@ namespace SlimeRancherMP.Net
                 catch { }
                 _directServerPeer = null;
             }
+            for (int i = 0; i < _clientRacePeers.Count; i++)
+            {
+                NetPeer other = _clientRacePeers[i];
+                if (other != null && _net != null && other.ConnectionState != ConnectionState.Disconnected)
+                {
+                    try { _net.DisconnectPeer(other); }
+                    catch { }
+                }
+            }
+            _clientRacePeers.Clear();
 
             if (_relayPeer == null || _relayPeer.ConnectionState != ConnectionState.Connected)
             {
@@ -922,6 +933,11 @@ namespace SlimeRancherMP.Net
 
         private void SendFramesToPeer(NetPeer peer, PacketType type, byte[] payload, DeliveryMethod method)
         {
+            if (payload.Length > NetPacket.MaxPacketBytes)
+            {
+                if (Plugin.Log != null) Plugin.Log.LogWarning("[SRMP] Paquete UDP descartado por exceder MaxPacketBytes: " + payload.Length);
+                return;
+            }
             if (payload.Length <= MaxChunkPayload)
             {
                 if (method == DeliveryMethod.Unreliable || method == DeliveryMethod.Sequenced || method == DeliveryMethod.ReliableSequenced)
@@ -960,6 +976,11 @@ namespace SlimeRancherMP.Net
 
         private void SendFramesViaRelay(NetPeer relayPeer, byte relayMsgType, int targetClientId, PacketType type, byte[] payload, DeliveryMethod method)
         {
+            if (payload.Length > NetPacket.MaxPacketBytes)
+            {
+                if (Plugin.Log != null) Plugin.Log.LogWarning("[SRMP] Paquete Relay descartado por exceder MaxPacketBytes: " + payload.Length);
+                return;
+            }
             if (payload.Length <= MaxChunkPayload)
             {
                 if (method == DeliveryMethod.Unreliable || method == DeliveryMethod.Sequenced || method == DeliveryMethod.ReliableSequenced)
@@ -1034,6 +1055,13 @@ namespace SlimeRancherMP.Net
             }
             else if (Role == NetworkRole.Client)
             {
+                if (_usingRelayFallback)
+                {
+                    // Already fell back to Relay; reject late NAT punch peers to prevent duplicate ClientConnected/reload
+                    try { _net.DisconnectPeer(peer); }
+                    catch { }
+                    return;
+                }
                 if (_directServerPeer != null && _directServerPeer != peer && _directServerPeer.ConnectionState == ConnectionState.Connected)
                 {
                     try { _net.DisconnectPeer(peer); }
@@ -1296,6 +1324,7 @@ namespace SlimeRancherMP.Net
                         string code = reader.GetString();
                         if (!hasNewHost)
                         {
+                            ClearChunksForPeer(0);
                             if (_directServerPeer != null && _net != null)
                             {
                                 try { _net.DisconnectPeer(_directServerPeer); }
@@ -1314,6 +1343,7 @@ namespace SlimeRancherMP.Net
                         }
                         else
                         {
+                            ClearChunksForPeer(0);
                             int clientId = reader.AvailableBytes >= 4 ? reader.GetInt() : _myRelayClientId;
                             _roomCode = code;
                             _myRelayClientId = clientId;
@@ -1362,7 +1392,11 @@ namespace SlimeRancherMP.Net
                     {
                         _clientPunchSent = true;
                         NetPeer candidate = _net.Connect(targetEndPoint, RelayProtocol.GameConnectionKey);
-                        if (_directServerPeer == null) _directServerPeer = candidate;
+                        if (candidate != null)
+                        {
+                            if (_directServerPeer == null) _directServerPeer = candidate;
+                            else _clientRacePeers.Add(candidate);
+                        }
                     }
                 }
             }
@@ -1403,12 +1437,24 @@ namespace SlimeRancherMP.Net
                 ChunkAssembly asm;
                 if (!_chunkAssemblies.TryGetValue(key, out asm))
                 {
+                    float nowChunk = UnityEngine.Time.realtimeSinceStartup;
+                    if (_chunkAssemblies.Count >= 64)
+                    {
+                        _cleanupChunkKeys.Clear();
+                        foreach (KeyValuePair<long, ChunkAssembly> kv in _chunkAssemblies)
+                        {
+                            if ((nowChunk - kv.Value.CreatedAt) > 20f) _cleanupChunkKeys.Add(kv.Key);
+                        }
+                        for (int i = 0; i < _cleanupChunkKeys.Count; i++) _chunkAssemblies.Remove(_cleanupChunkKeys[i]);
+                        if (_chunkAssemblies.Count >= 64) return;
+                    }
                     asm = new ChunkAssembly
                     {
                         Type = pType,
                         TotalChunks = totalChunks,
                         Buffer = new byte[totalLen],
-                        Seen = new bool[totalChunks]
+                        Seen = new bool[totalChunks],
+                        CreatedAt = nowChunk
                     };
                     _chunkAssemblies[key] = asm;
                 }

@@ -55,7 +55,7 @@ namespace SlimeRancherMP.Game.Sync
         private static readonly FieldInfo SlimeFaceCurrStateField = AccessTools.Field(typeof(SlimeFaceAnimator), "currState");
         private static readonly FieldInfo SlimeFaceStateExprField = AccessTools.Field(AccessTools.Inner(typeof(SlimeFaceAnimator), "State"), "facialExpression");
 
-        private static ActorModel SafeGetActorModel(GameModel gm, long actorId)
+        public static ActorModel SafeGetActorModel(GameModel gm, long actorId)
         {
             if (gm == null || actorId <= 0) return null;
             Dictionary<long, ActorModel> all = gm.AllActors();
@@ -153,6 +153,8 @@ namespace SlimeRancherMP.Game.Sync
         private readonly Dictionary<long, GameObject> _hostActorsById = new Dictionary<long, GameObject>();
         private readonly Dictionary<long, SentState> _lastSentActorStates = new Dictionary<long, SentState>();
         private readonly Dictionary<long, OwnerRecord> _actorOwners = new Dictionary<long, OwnerRecord>();
+        private readonly Dictionary<long, float> _recentlyReleasedOwners = new Dictionary<long, float>();
+        private readonly List<int> _cleanupInstanceIds = new List<int>(64);
 
         // Pre-allocated scratch buffers to avoid GC pressure at 15 Hz
         private readonly List<long> _cleanupIds = new List<long>(64);
@@ -202,6 +204,8 @@ namespace SlimeRancherMP.Game.Sync
             _hostActorsById.Clear();
             _lastSentActorStates.Clear();
             _actorOwners.Clear();
+            _recentlyReleasedOwners.Clear();
+            _cleanupInstanceIds.Clear();
             _cleanupIds.Clear();
             _candidatesBuffer.Clear();
             _toSendBuffer.Clear();
@@ -265,6 +269,8 @@ namespace SlimeRancherMP.Game.Sync
             _missingSpawnQueryBatch.Clear();
             _lastSentActorStates.Clear();
             _actorOwners.Clear();
+            _recentlyReleasedOwners.Clear();
+            _cleanupInstanceIds.Clear();
             _hostActorsById.Clear();
 
             RebuildHostActorCacheIfEmpty();
@@ -343,14 +349,14 @@ namespace SlimeRancherMP.Game.Sync
             }
             if (!inactive && !hibernating) return;
 
-            go.transform.position = pos;
-            go.transform.rotation = rot;
-
             RegionRegistry reg = SceneContext.Instance != null ? SceneContext.Instance.RegionRegistry : null;
             if (reg == null || rm == null) return;
 
             RegionRegistry.RegionSetId targetSet = SanitizeRegionSet(regSet);
             if (!reg.IsCurrRegionSet(targetSet)) return;
+
+            go.transform.position = pos;
+            go.transform.rotation = rot;
 
             if (_clientWakeRegionsBuffer == null) _clientWakeRegionsBuffer = new List<Region>(8);
             _clientWakeRegionsBuffer.Clear();
@@ -1073,7 +1079,10 @@ namespace SlimeRancherMP.Game.Sync
 
             float scale;
             byte resState;
-            GetHostActorResourceState(null, go != null ? go.transform : null, out scale, out resState);
+            ActorModel spawnedModel = (SceneContext.Instance != null && SceneContext.Instance.GameModel != null)
+                ? SafeGetActorModel(SceneContext.Instance.GameModel, actorId)
+                : null;
+            GetHostActorResourceState(spawnedModel, go != null ? go.transform : null, out scale, out resState);
 
             using (PacketWriter pw = PacketWriter.Rent())
             {
@@ -1188,7 +1197,7 @@ namespace SlimeRancherMP.Game.Sync
                         Vector3 pos = pr.ReadVector3();
                         Quaternion rot = pr.ReadQuaternion();
                         Vector3 vel = pr.ReadVector3();
-                        if (SessionAuthority.HasAuthorityOver(instId))
+                        if (SessionAuthority.HasAuthorityOver(instId) && WorldSyncController.IsSyncableIdent(ident))
                         {
                             SpawnActorFromClientRequest(ident, reg, pos, rot, vel);
                         }
@@ -1213,14 +1222,24 @@ namespace SlimeRancherMP.Game.Sync
                     if (SessionAuthority.IsLocalAuthority)
                     {
                         long actorId = pr.ReadInt64();
+                        float nowClaim = Time.realtimeSinceStartup;
                         OwnerRecord rec;
-                        if (!_actorOwners.TryGetValue(actorId, out rec))
+                        if (_actorOwners.TryGetValue(actorId, out rec))
+                        {
+                            if (rec.PeerId != senderPeerId && (nowClaim - rec.LastHeartbeat) < 1.5f)
+                            {
+                                // Another peer actively owns this actor; don't steal ownership mid-hold
+                                return true;
+                            }
+                        }
+                        else
                         {
                             rec = new OwnerRecord();
                             _actorOwners[actorId] = rec;
                         }
+                        _recentlyReleasedOwners.Remove(actorId);
                         rec.PeerId = senderPeerId;
-                        rec.LastHeartbeat = Time.realtimeSinceStartup;
+                        rec.LastHeartbeat = nowClaim;
                         GameObject claimedGo = FindHostActorById(actorId);
                         DetachHostTreeJoint(claimedGo);
                         ApplyHostOwnershipLocks(claimedGo, rec);
@@ -1324,13 +1343,19 @@ namespace SlimeRancherMP.Game.Sync
                 // so GameModel.AllActors() stays consistent across all peers for Host Migration.
                 GameObject spawned = null;
                 Dictionary<long, ActorModel> all = SceneContext.Instance.GameModel.AllActors();
-                if (all != null && all.ContainsKey(hostActorId))
+                ActorModel existingModel;
+                if (all != null && all.TryGetValue(hostActorId, out existingModel))
                 {
-                    GameObject byScan = FindHostActorById(hostActorId);
-                    if (byScan != null && Identifiable.GetId(byScan) == ident)
+                    GameObject existingObj = null;
+                    if (existingModel != null && ActorModelTransformField != null)
                     {
-                        AttachPuppetComponent(hostActorId, byScan, pos, rot);
-                        return byScan;
+                        Transform tr = ActorModelTransformField.GetValue(existingModel) as Transform;
+                        if (tr != null) existingObj = tr.gameObject;
+                    }
+                    if (existingObj != null && Identifiable.GetId(existingObj) == ident)
+                    {
+                        AttachPuppetComponent(hostActorId, existingObj, pos, rot);
+                        return existingObj;
                     }
                     // Collision with an unrelated local actor ID on client: spawn fresh without reusing wrong prefab
                     spawned = SceneContext.Instance.GameModel.InstantiateActor(prefab, reg, pos, rot, false);
@@ -1448,14 +1473,22 @@ namespace SlimeRancherMP.Game.Sync
 
             for (int i = 0; i < count; i++)
             {
+                if (!pr.HasBytes(12)) break;
                 long hostActorId = (long)pr.ReadVarUInt64();
+                if (!pr.HasBytes(11)) break;
                 byte flags = pr.ReadByte();
                 Vector3 pos = pr.ReadQuantizedOffset(origin);
                 Quaternion rot = pr.ReadCompressedQuaternion();
-                float scale = ((flags & BatchFlagHasScale) != 0) ? (pr.ReadUInt16() * 0.001f) : 1f;
+                float scale = 1f;
+                if ((flags & BatchFlagHasScale) != 0)
+                {
+                    if (!pr.HasBytes(2)) break;
+                    scale = pr.ReadUInt16() * 0.001f;
+                }
                 byte resState;
                 if ((flags & BatchFlagHasResState) != 0)
                 {
+                    if (!pr.HasBytes(1)) break;
                     resState = pr.ReadByte();
                 }
                 else if ((flags & BatchFlagSlimeHappy) != 0)
@@ -1532,6 +1565,22 @@ namespace SlimeRancherMP.Game.Sync
                 {
                     _remoteActorsByHostId.Remove(_cleanupIds[i]);
                 }
+                if (_instanceIdToHostId.Count > _remoteActorsByHostId.Count + 64)
+                {
+                    _cleanupInstanceIds.Clear();
+                    foreach (KeyValuePair<int, long> kv in _instanceIdToHostId)
+                    {
+                        if (!_remoteActorsByHostId.ContainsKey(kv.Value))
+                        {
+                            _cleanupInstanceIds.Add(kv.Key);
+                        }
+                    }
+                    for (int i = 0; i < _cleanupInstanceIds.Count; i++)
+                    {
+                        _instanceIdToHostId.Remove(_cleanupInstanceIds[i]);
+                    }
+                    _cleanupInstanceIds.Clear();
+                }
             }
         }
 
@@ -1595,6 +1644,7 @@ namespace SlimeRancherMP.Game.Sync
                 if (col == null) continue;
                 if (col.GetComponentInParent<Identifiable>() != null) continue;
                 if (col.GetComponentInParent<vp_FPController>() != null) continue;
+                if (col.GetComponentInParent<RemotePlayerAvatar>() != null) continue;
                 if (downHits[i].point.y > highestGroundY)
                 {
                     highestGroundY = downHits[i].point.y;
@@ -1720,18 +1770,26 @@ namespace SlimeRancherMP.Game.Sync
 
         private void ApplyOwnedActorUpdateOnHost(int senderPeerId, long hostActorId, Vector3 pos, Quaternion rot)
         {
+            float now = Time.realtimeSinceStartup;
             OwnerRecord rec;
             if (!_actorOwners.TryGetValue(hostActorId, out rec))
             {
-                rec = new OwnerRecord { PeerId = senderPeerId, LastHeartbeat = Time.realtimeSinceStartup };
-                _actorOwners[hostActorId] = rec;
+                // Ignore late out-of-order unreliable UDP updates arriving right after a reliable release
+                float releaseUntil;
+                if (_recentlyReleasedOwners.TryGetValue(hostActorId, out releaseUntil))
+                {
+                    if (now < releaseUntil) return;
+                    _recentlyReleasedOwners.Remove(hostActorId);
+                }
+                // Only accept position updates for actors with an active reliable claim
+                return;
             }
             else if (rec.PeerId != senderPeerId)
             {
                 return;
             }
 
-            rec.LastHeartbeat = Time.realtimeSinceStartup;
+            rec.LastHeartbeat = now;
             GameObject go = FindHostActorById(hostActorId);
             if (go != null)
             {
@@ -1751,11 +1809,16 @@ namespace SlimeRancherMP.Game.Sync
         private void ReleaseOwnedActorOnHost(int senderPeerId, long hostActorId, Vector3 pos, Quaternion rot, Vector3 vel)
         {
             OwnerRecord rec;
-            if (_actorOwners.TryGetValue(hostActorId, out rec) && rec.PeerId == senderPeerId)
+            if (!_actorOwners.TryGetValue(hostActorId, out rec) || rec.PeerId != senderPeerId)
             {
-                ReleaseHostOwnershipLocks(hostActorId, rec);
-                _actorOwners.Remove(hostActorId);
+                // Stale or non-owner release must not hijack or teleport an actor owned by Host or another peer
+                return;
             }
+
+            ReleaseHostOwnershipLocks(hostActorId, rec);
+            _actorOwners.Remove(hostActorId);
+            _recentlyReleasedOwners[hostActorId] = Time.realtimeSinceStartup + 0.5f;
+
             GameObject go = FindHostActorById(hostActorId);
             if (go != null)
             {

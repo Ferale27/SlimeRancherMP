@@ -32,10 +32,12 @@ namespace SlimeRancherMP.Game.Sync
 
         private readonly List<ActorModel> _snapshotActorsBuffer = new List<ActorModel>(160);
         private readonly object _pendingSendLock = new object();
+        private static readonly object _replicaDiskLock = new object();
         private readonly Queue<PendingSaveSend> _pendingSends = new Queue<PendingSaveSend>();
         private byte[] _pendingImportedSrmp;
         private float _nextReplicaBroadcastTime;
         private bool _replicaJobRunning;
+        private int _sessionGeneration;
 
         public int LastReplicatedSaveVersion { get; private set; }
 
@@ -43,6 +45,7 @@ namespace SlimeRancherMP.Game.Sync
         {
             lock (_pendingSendLock)
             {
+                _sessionGeneration++;
                 _pendingSends.Clear();
                 _pendingImportedSrmp = null;
                 _replicaJobRunning = false;
@@ -164,6 +167,12 @@ namespace SlimeRancherMP.Game.Sync
                     if (meta != null)
                     {
                         WriteReplicaToDiskAsync(meta.WorldUUID, rawSav, rawSrmp);
+                        // Also persist the downloaded sidecar under the local bound slot name so OnLocalGameLoaded
+                        // finds the remote LastHostPlayerUuid & profiles instead of overwriting with stale local disk data.
+                        if (rawSrmp != null && rawSrmp.Length > 0 && !string.IsNullOrEmpty(meta.ShortWorldId))
+                        {
+                            WriteSlotSidecarRaw("SRMP_" + meta.ShortWorldId, rawSrmp);
+                        }
                     }
 
                     WorldSyncController.SetPendingRemoteSave(rawSav);
@@ -198,10 +207,12 @@ namespace SlimeRancherMP.Game.Sync
             SavedGame sg = GameContext.Instance.AutoSaveDirector.SavedGame;
             if (sg == null) return;
 
+            int jobGen;
             lock (_pendingSendLock)
             {
                 if (_replicaJobRunning) return;
                 _replicaJobRunning = true;
+                jobGen = _sessionGeneration;
             }
 
             try
@@ -231,6 +242,16 @@ namespace SlimeRancherMP.Game.Sync
                 string cloudUrl = (Plugin.Instance != null) ? Plugin.Instance.CloudSyncUrl.Value : string.Empty;
                 bool triggerCloud = (alsoUploadCloud || cloudEnabled) && !string.IsNullOrEmpty(cloudUrl);
 
+                WorldMetadata cloudMetaSnap = new WorldMetadata
+                {
+                    WorldUUID = worldUuid,
+                    WorldToken = worldToken,
+                    SaveVersion = saveVersion,
+                    BaseCloudVersion = baseCloudVersion,
+                    CloudSyncEnabled = cloudEnabled,
+                    LastHostPlayerUuid = lastHostUuid
+                };
+
                 ThreadPool.QueueUserWorkItem(delegate (object state)
                 {
                     try
@@ -256,21 +277,24 @@ namespace SlimeRancherMP.Game.Sync
 
                             lock (_pendingSendLock)
                             {
-                                _pendingSends.Enqueue(new PendingSaveSend
+                                if (_sessionGeneration == jobGen)
                                 {
-                                    PeerId = -1,
-                                    PacketKind = PacketType.WorldReplicaSync,
-                                    Payload = payload,
-                                    SaveVersion = saveVersion,
-                                    CompressedKb = (savGz.Length + srmpGz.Length) / 1024,
-                                    RawKb = (rawSav.Length + rawSrmp.Length) / 1024
-                                });
+                                    _pendingSends.Enqueue(new PendingSaveSend
+                                    {
+                                        PeerId = -1,
+                                        PacketKind = PacketType.WorldReplicaSync,
+                                        Payload = payload,
+                                        SaveVersion = saveVersion,
+                                        CompressedKb = (savGz.Length + srmpGz.Length) / 1024,
+                                        RawKb = (rawSav.Length + rawSrmp.Length) / 1024
+                                    });
+                                }
                             }
                         }
 
-                        if (triggerCloud && meta != null)
+                        if (triggerCloud)
                         {
-                            CloudSyncClient.UploadWorldAsync(cloudUrl, meta, savGz, srmpGz);
+                            CloudSyncClient.UploadWorldAsync(cloudUrl, cloudMetaSnap, savGz, srmpGz);
                         }
                     }
                     catch (Exception bgEx)
@@ -281,7 +305,10 @@ namespace SlimeRancherMP.Game.Sync
                     {
                         lock (_pendingSendLock)
                         {
-                            _replicaJobRunning = false;
+                            if (_sessionGeneration == jobGen)
+                            {
+                                _replicaJobRunning = false;
+                            }
                         }
                     }
                 });
@@ -513,23 +540,61 @@ namespace SlimeRancherMP.Game.Sync
             });
         }
 
+        private static void WriteSlotSidecarRaw(string saveKey, byte[] rawSrmp)
+        {
+            if (string.IsNullOrEmpty(saveKey) || rawSrmp == null || rawSrmp.Length == 0) return;
+            lock (_replicaDiskLock)
+            {
+                try
+                {
+                    string dir = Path.Combine(BepInEx.Paths.ConfigPath, "SlimeRancherMP_Worlds");
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    string safe = saveKey;
+                    char[] invalid = Path.GetInvalidFileNameChars();
+                    for (int i = 0; i < invalid.Length; i++) safe = safe.Replace(invalid[i], '_');
+                    WriteFileAtomic(Path.Combine(dir, safe + ".srmp"), rawSrmp);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[SRMP] Error guardando sidecar descargado en slot local: " + ex.Message);
+                }
+            }
+        }
+
+        private static void WriteFileAtomic(string targetPath, byte[] bytes)
+        {
+            string tmpPath = targetPath + ".tmp." + Guid.NewGuid().ToString("N");
+            File.WriteAllBytes(tmpPath, bytes);
+            if (File.Exists(targetPath))
+            {
+                File.Replace(tmpPath, targetPath, null);
+            }
+            else
+            {
+                File.Move(tmpPath, targetPath);
+            }
+        }
+
         private static void WriteReplicaToDiskInternal(string worldUuid, byte[] rawSav, byte[] rawSrmp)
         {
             if (string.IsNullOrEmpty(worldUuid)) return;
-            string dir = Path.Combine(Path.Combine(BepInEx.Paths.ConfigPath, "SlimeRancherMP_Worlds"), "Replicas");
-            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-
-            string safeId = worldUuid;
-            char[] invalid = Path.GetInvalidFileNameChars();
-            for (int i = 0; i < invalid.Length; i++) safeId = safeId.Replace(invalid[i], '_');
-
-            if (rawSav != null && rawSav.Length > 0)
+            lock (_replicaDiskLock)
             {
-                File.WriteAllBytes(Path.Combine(dir, safeId + ".sav"), rawSav);
-            }
-            if (rawSrmp != null && rawSrmp.Length > 0)
-            {
-                File.WriteAllBytes(Path.Combine(dir, safeId + ".srmp"), rawSrmp);
+                string dir = Path.Combine(Path.Combine(BepInEx.Paths.ConfigPath, "SlimeRancherMP_Worlds"), "Replicas");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                string safeId = worldUuid;
+                char[] invalid = Path.GetInvalidFileNameChars();
+                for (int i = 0; i < invalid.Length; i++) safeId = safeId.Replace(invalid[i], '_');
+
+                if (rawSav != null && rawSav.Length > 0)
+                {
+                    WriteFileAtomic(Path.Combine(dir, safeId + ".sav"), rawSav);
+                }
+                if (rawSrmp != null && rawSrmp.Length > 0)
+                {
+                    WriteFileAtomic(Path.Combine(dir, safeId + ".srmp"), rawSrmp);
+                }
             }
         }
 
@@ -645,6 +710,7 @@ namespace SlimeRancherMP.Game.Sync
 
         private static byte[] DecompressBytes(byte[] compressed)
         {
+            const int MaxDecompressedBytes = 32 * 1024 * 1024;
             using (MemoryStream inMs = new MemoryStream(compressed))
             using (GZipStream gz = new GZipStream(inMs, CompressionMode.Decompress))
             using (MemoryStream outMs = new MemoryStream())
@@ -654,6 +720,10 @@ namespace SlimeRancherMP.Game.Sync
                 while ((read = gz.Read(buf, 0, buf.Length)) > 0)
                 {
                     outMs.Write(buf, 0, read);
+                    if (outMs.Length > MaxDecompressedBytes)
+                    {
+                        throw new InvalidDataException("Compressed payload exceeds 32 MB safety limit.");
+                    }
                 }
                 return outMs.ToArray();
             }

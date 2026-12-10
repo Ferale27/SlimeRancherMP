@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
@@ -13,6 +14,39 @@ namespace SlimeRancherMP.Core
     /// </summary>
     public static class SceneRegistry
     {
+        private struct SceneKey : IEquatable<SceneKey>
+        {
+            public readonly string InstanceId;
+            public readonly string Id;
+
+            public SceneKey(string instanceId, string id)
+            {
+                InstanceId = SessionIdentity.NormalizeInstanceId(instanceId);
+                Id = id ?? string.Empty;
+            }
+
+            public bool Equals(SceneKey other)
+            {
+                return string.Equals(InstanceId, other.InstanceId, StringComparison.Ordinal)
+                    && string.Equals(Id, other.Id, StringComparison.Ordinal);
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is SceneKey && Equals((SceneKey)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h1 = InstanceId != null ? InstanceId.GetHashCode() : 0;
+                    int h2 = Id != null ? Id.GetHashCode() : 0;
+                    return (h1 * 397) ^ h2;
+                }
+            }
+        }
+
         private static readonly FieldInfo SiloModelField = AccessTools.Field(typeof(SiloStorage), "model");
         private static readonly FieldInfo LandPlotGameObjField = AccessTools.Field(typeof(LandPlotModel), "gameObj");
         private static readonly FieldInfo GadgetSiteModelField = AccessTools.Field(typeof(GadgetSite), "model");
@@ -24,27 +58,23 @@ namespace SlimeRancherMP.Core
         private static readonly FieldInfo OasisGameObjField = AccessTools.Field(typeof(OasisModel), "gameObj");
         private static readonly FieldInfo SwitchGameObjField = AccessTools.Field(typeof(MasterSwitchModel), "gameObj");
 
-        private static readonly Dictionary<string, LandPlotLocation> _plots = new Dictionary<string, LandPlotLocation>();
-        private static readonly Dictionary<string, GadgetSite> _gadgetSites = new Dictionary<string, GadgetSite>();
-        private static readonly Dictionary<string, AccessDoor> _doors = new Dictionary<string, AccessDoor>();
-        private static readonly Dictionary<string, GordoEat> _gordos = new Dictionary<string, GordoEat>();
-        private static readonly Dictionary<string, TreasurePod> _pods = new Dictionary<string, TreasurePod>();
-        private static readonly Dictionary<string, PuzzleSlot> _puzzleSlots = new Dictionary<string, PuzzleSlot>();
-        private static readonly Dictionary<string, Oasis> _oases = new Dictionary<string, Oasis>();
-        private static readonly Dictionary<string, WorldStateMasterSwitch> _switches = new Dictionary<string, WorldStateMasterSwitch>();
-        private static readonly Dictionary<string, List<SiloStorage>> _silosByPlot = new Dictionary<string, List<SiloStorage>>();
-        private static readonly Dictionary<string, SlimeFeeder> _feedersByPlot = new Dictionary<string, SlimeFeeder>();
+        private static readonly Dictionary<SceneKey, LandPlotLocation> _plots = new Dictionary<SceneKey, LandPlotLocation>();
+        private static readonly Dictionary<SceneKey, GadgetSite> _gadgetSites = new Dictionary<SceneKey, GadgetSite>();
+        private static readonly Dictionary<SceneKey, AccessDoor> _doors = new Dictionary<SceneKey, AccessDoor>();
+        private static readonly Dictionary<SceneKey, GordoEat> _gordos = new Dictionary<SceneKey, GordoEat>();
+        private static readonly Dictionary<SceneKey, TreasurePod> _pods = new Dictionary<SceneKey, TreasurePod>();
+        private static readonly Dictionary<SceneKey, PuzzleSlot> _puzzleSlots = new Dictionary<SceneKey, PuzzleSlot>();
+        private static readonly Dictionary<SceneKey, Oasis> _oases = new Dictionary<SceneKey, Oasis>();
+        private static readonly Dictionary<SceneKey, WorldStateMasterSwitch> _switches = new Dictionary<SceneKey, WorldStateMasterSwitch>();
+        private static readonly Dictionary<SceneKey, List<SiloStorage>> _silosByPlot = new Dictionary<SceneKey, List<SiloStorage>>();
+        private static readonly Dictionary<SceneKey, SlimeFeeder> _feedersByPlot = new Dictionary<SceneKey, SlimeFeeder>();
+        private static readonly List<SceneKey> _keysToRemoveScratch = new List<SceneKey>(64);
 
         private static bool _indexed;
         private static float _lastRebuildTime = -100f;
         private static float _lastDynamicRefreshTime = -100f;
         private const float RebuildCooldownSeconds = 3.0f;
         private const float DynamicRefreshCooldownSeconds = 1.0f;
-
-        private static string MakeKey(string instanceId, string id)
-        {
-            return SessionIdentity.NormalizeInstanceId(instanceId) + "::" + id;
-        }
 
         private static GameModel GetGameModel()
         {
@@ -71,6 +101,8 @@ namespace SlimeRancherMP.Core
         public static void RebuildIfNeeded()
         {
             if (_indexed) return;
+            float now = Time.realtimeSinceStartup;
+            if ((now - _lastRebuildTime) < RebuildCooldownSeconds) return;
             RebuildNow();
         }
 
@@ -93,21 +125,33 @@ namespace SlimeRancherMP.Core
         public static void RebuildNow()
         {
             Invalidate();
-            string inst = SessionIdentity.WorldInstanceId;
+            string inst = SessionIdentity.NormalizeInstanceId(SessionIdentity.LocalInstanceId);
             GameModel gm = GetGameModel();
-
-            if (gm != null)
-            {
-                PopulateFromGameModel(gm, inst);
-            }
-            else
-            {
-                PopulateFromSceneScanFallback(inst);
-            }
 
             _lastRebuildTime = Time.realtimeSinceStartup;
             _lastDynamicRefreshTime = _lastRebuildTime;
-            _indexed = true;
+
+            try
+            {
+                if (gm != null)
+                {
+                    PopulateFromGameModel(gm, inst);
+                    _indexed = true;
+                }
+                else
+                {
+                    PopulateFromSceneScanFallback(inst);
+                    _indexed = (_plots.Count + _gadgetSites.Count + _doors.Count + _gordos.Count + _pods.Count + _puzzleSlots.Count + _oases.Count + _switches.Count) > 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                _indexed = false;
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("[SRMP] SceneRegistry.RebuildNow fallo (reintento en " + RebuildCooldownSeconds + "s): " + ex.Message);
+                }
+            }
         }
 
         private static void PopulateFromGameModel(GameModel gm, string inst)
@@ -121,7 +165,7 @@ namespace SlimeRancherMP.Core
                     LandPlotLocation loc = ResolvePlotLocation(kv.Value);
                     if (loc != null)
                     {
-                        string key = MakeKey(inst, kv.Key);
+                        SceneKey key = new SceneKey(inst, kv.Key);
                         _plots[key] = loc;
                         IndexPlotDynamicChildren(key, loc);
                     }
@@ -135,199 +179,140 @@ namespace SlimeRancherMP.Core
                 {
                     if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
                     GadgetSite site = ResolveGadgetSite(kv.Value);
-                    if (site != null)
-                    {
-                        _gadgetSites[MakeKey(inst, kv.Key)] = site;
-                    }
+                    if (site != null) _gadgetSites[new SceneKey(inst, kv.Key)] = site;
                 }
             }
 
-            Dictionary<string, AccessDoorModel> doors = gm.AllDoors();
-            if (doors != null)
-            {
-                foreach (KeyValuePair<string, AccessDoorModel> kv in doors)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    AccessDoor door = ResolveComponent<AccessDoor>(AccessDoorGameObjField, kv.Value);
-                    if (door != null)
-                    {
-                        _doors[MakeKey(inst, kv.Key)] = door;
-                    }
-                }
-            }
+            PopulateDictFromModel(gm.AllDoors(), AccessDoorGameObjField, inst, _doors);
+            PopulateDictFromModel(gm.AllGordos(), GordoGameObjField, inst, _gordos);
+            PopulateDictFromModel(gm.AllPods(), TreasurePodGameObjField, inst, _pods);
+            PopulateDictFromModel(gm.AllSlots(), PuzzleSlotGameObjField, inst, _puzzleSlots);
+            PopulateDictFromModel(gm.AllOases(), OasisGameObjField, inst, _oases);
+            PopulateDictFromModel(gm.AllSwitches(), SwitchGameObjField, inst, _switches);
+        }
 
-            Dictionary<string, GordoModel> gordos = gm.AllGordos();
-            if (gordos != null)
+        private static void PopulateDictFromModel<TModel, TComp>(
+            Dictionary<string, TModel> source,
+            FieldInfo gameObjField,
+            string inst,
+            Dictionary<SceneKey, TComp> target) where TComp : Component
+        {
+            if (source == null) return;
+            foreach (KeyValuePair<string, TModel> kv in source)
             {
-                foreach (KeyValuePair<string, GordoModel> kv in gordos)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    GordoEat gordo = ResolveComponent<GordoEat>(GordoGameObjField, kv.Value);
-                    if (gordo != null)
-                    {
-                        _gordos[MakeKey(inst, kv.Key)] = gordo;
-                    }
-                }
-            }
-
-            Dictionary<string, TreasurePodModel> pods = gm.AllPods();
-            if (pods != null)
-            {
-                foreach (KeyValuePair<string, TreasurePodModel> kv in pods)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    TreasurePod pod = ResolveComponent<TreasurePod>(TreasurePodGameObjField, kv.Value);
-                    if (pod != null)
-                    {
-                        _pods[MakeKey(inst, kv.Key)] = pod;
-                    }
-                }
-            }
-
-            Dictionary<string, PuzzleSlotModel> slots = gm.AllSlots();
-            if (slots != null)
-            {
-                foreach (KeyValuePair<string, PuzzleSlotModel> kv in slots)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    PuzzleSlot slot = ResolveComponent<PuzzleSlot>(PuzzleSlotGameObjField, kv.Value);
-                    if (slot != null)
-                    {
-                        _puzzleSlots[MakeKey(inst, kv.Key)] = slot;
-                    }
-                }
-            }
-
-            Dictionary<string, OasisModel> oases = gm.AllOases();
-            if (oases != null)
-            {
-                foreach (KeyValuePair<string, OasisModel> kv in oases)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    Oasis oasis = ResolveComponent<Oasis>(OasisGameObjField, kv.Value);
-                    if (oasis != null)
-                    {
-                        _oases[MakeKey(inst, kv.Key)] = oasis;
-                    }
-                }
-            }
-
-            Dictionary<string, MasterSwitchModel> switches = gm.AllSwitches();
-            if (switches != null)
-            {
-                foreach (KeyValuePair<string, MasterSwitchModel> kv in switches)
-                {
-                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
-                    WorldStateMasterSwitch sw = ResolveComponent<WorldStateMasterSwitch>(SwitchGameObjField, kv.Value);
-                    if (sw != null)
-                    {
-                        _switches[MakeKey(inst, kv.Key)] = sw;
-                    }
-                }
+                if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                TComp comp = ResolveComponent<TComp>(gameObjField, kv.Value);
+                if (comp != null) target[new SceneKey(inst, kv.Key)] = comp;
             }
         }
 
         private static void PopulateFromSceneScanFallback(string inst)
         {
-            LandPlotLocation[] plots = Object.FindObjectsOfType<LandPlotLocation>();
+            LandPlotLocation[] plots = UnityEngine.Object.FindObjectsOfType<LandPlotLocation>();
             for (int i = 0; i < plots.Length; i++)
             {
                 if (plots[i] != null && !string.IsNullOrEmpty(plots[i].id))
                 {
-                    string key = MakeKey(inst, plots[i].id);
+                    SceneKey key = new SceneKey(inst, plots[i].id);
                     _plots[key] = plots[i];
                     IndexPlotDynamicChildren(key, plots[i]);
                 }
             }
 
-            GadgetSite[] sites = Object.FindObjectsOfType<GadgetSite>();
+            GadgetSite[] sites = UnityEngine.Object.FindObjectsOfType<GadgetSite>();
             for (int i = 0; i < sites.Length; i++)
             {
                 string sid = GetGadgetSiteId(sites[i]);
                 if (!string.IsNullOrEmpty(sid))
-                    _gadgetSites[MakeKey(inst, sid)] = sites[i];
+                    _gadgetSites[new SceneKey(inst, sid)] = sites[i];
             }
 
-            AccessDoor[] doors = Object.FindObjectsOfType<AccessDoor>();
+            AccessDoor[] doors = UnityEngine.Object.FindObjectsOfType<AccessDoor>();
             for (int i = 0; i < doors.Length; i++)
-            {
                 if (doors[i] != null && !string.IsNullOrEmpty(doors[i].id))
-                    _doors[MakeKey(inst, doors[i].id)] = doors[i];
-            }
+                    _doors[new SceneKey(inst, doors[i].id)] = doors[i];
 
-            GordoEat[] gordos = Object.FindObjectsOfType<GordoEat>();
+            GordoEat[] gordos = UnityEngine.Object.FindObjectsOfType<GordoEat>();
             for (int i = 0; i < gordos.Length; i++)
-            {
                 if (gordos[i] != null && !string.IsNullOrEmpty(gordos[i].id))
-                    _gordos[MakeKey(inst, gordos[i].id)] = gordos[i];
-            }
+                    _gordos[new SceneKey(inst, gordos[i].id)] = gordos[i];
 
-            TreasurePod[] pods = Object.FindObjectsOfType<TreasurePod>();
+            TreasurePod[] pods = UnityEngine.Object.FindObjectsOfType<TreasurePod>();
             for (int i = 0; i < pods.Length; i++)
-            {
                 if (pods[i] != null && !string.IsNullOrEmpty(pods[i].id))
-                    _pods[MakeKey(inst, pods[i].id)] = pods[i];
-            }
+                    _pods[new SceneKey(inst, pods[i].id)] = pods[i];
 
-            PuzzleSlot[] slots = Object.FindObjectsOfType<PuzzleSlot>();
+            PuzzleSlot[] slots = UnityEngine.Object.FindObjectsOfType<PuzzleSlot>();
             for (int i = 0; i < slots.Length; i++)
-            {
                 if (slots[i] != null && !string.IsNullOrEmpty(slots[i].id))
-                    _puzzleSlots[MakeKey(inst, slots[i].id)] = slots[i];
-            }
+                    _puzzleSlots[new SceneKey(inst, slots[i].id)] = slots[i];
 
-            Oasis[] oases = Object.FindObjectsOfType<Oasis>();
+            Oasis[] oases = UnityEngine.Object.FindObjectsOfType<Oasis>();
             for (int i = 0; i < oases.Length; i++)
-            {
                 if (oases[i] != null && !string.IsNullOrEmpty(oases[i].id))
-                    _oases[MakeKey(inst, oases[i].id)] = oases[i];
-            }
+                    _oases[new SceneKey(inst, oases[i].id)] = oases[i];
 
-            WorldStateMasterSwitch[] switches = Object.FindObjectsOfType<WorldStateMasterSwitch>();
+            WorldStateMasterSwitch[] switches = UnityEngine.Object.FindObjectsOfType<WorldStateMasterSwitch>();
             for (int i = 0; i < switches.Length; i++)
-            {
                 if (switches[i] != null && !string.IsNullOrEmpty(switches[i].id))
-                    _switches[MakeKey(inst, switches[i].id)] = switches[i];
-            }
+                    _switches[new SceneKey(inst, switches[i].id)] = switches[i];
         }
 
         private static T ResolveComponent<T>(FieldInfo gameObjField, object model) where T : Component
         {
             if (gameObjField == null || model == null) return null;
-            GameObject go = gameObjField.GetValue(model) as GameObject;
-            if (go == null) return null;
-            T comp = go.GetComponent<T>();
-            if (comp == null) comp = go.GetComponentInChildren<T>(true);
-            return comp;
+            try
+            {
+                GameObject go = gameObjField.GetValue(model) as GameObject;
+                if (go == null) return null;
+                T comp = go.GetComponent<T>();
+                if (comp == null) comp = go.GetComponentInChildren<T>(true);
+                return comp;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static LandPlotLocation ResolvePlotLocation(LandPlotModel lpm)
         {
             if (LandPlotGameObjField == null || lpm == null) return null;
-            GameObject go = LandPlotGameObjField.GetValue(lpm) as GameObject;
-            if (go == null) return null;
-            LandPlotLocation loc = go.GetComponent<LandPlotLocation>();
-            if (loc == null) loc = go.GetComponentInParent<LandPlotLocation>();
-            return loc;
+            try
+            {
+                GameObject go = LandPlotGameObjField.GetValue(lpm) as GameObject;
+                if (go == null) return null;
+                LandPlotLocation loc = go.GetComponent<LandPlotLocation>();
+                if (loc == null) loc = go.GetComponentInParent<LandPlotLocation>();
+                return loc;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static GadgetSite ResolveGadgetSite(GadgetSiteModel gsm)
         {
             if (gsm == null) return null;
-            if (gsm.transform != null)
+            try
             {
-                GadgetSite site = gsm.transform.GetComponent<GadgetSite>();
-                if (site != null) return site;
+                if (gsm.transform != null)
+                {
+                    GadgetSite site = gsm.transform.GetComponent<GadgetSite>();
+                    if (site != null) return site;
+                }
+                if (GadgetSiteParticipantField != null)
+                {
+                    GadgetSite site = GadgetSiteParticipantField.GetValue(gsm) as GadgetSite;
+                    if (site != null) return site;
+                }
             }
-            if (GadgetSiteParticipantField != null)
-            {
-                GadgetSite site = GadgetSiteParticipantField.GetValue(gsm) as GadgetSite;
-                if (site != null) return site;
-            }
+            catch { }
             return null;
         }
 
-        private static void IndexPlotDynamicChildren(string key, LandPlotLocation loc)
+        private static void IndexPlotDynamicChildren(SceneKey key, LandPlotLocation loc)
         {
             if (loc == null) return;
 
@@ -339,14 +324,8 @@ namespace SlimeRancherMP.Core
                 {
                     if (silos[i] != null) list.Add(silos[i]);
                 }
-                if (list.Count > 0)
-                {
-                    _silosByPlot[key] = list;
-                }
-                else
-                {
-                    _silosByPlot.Remove(key);
-                }
+                if (list.Count > 0) _silosByPlot[key] = list;
+                else _silosByPlot.Remove(key);
             }
             else
             {
@@ -354,22 +333,39 @@ namespace SlimeRancherMP.Core
             }
 
             SlimeFeeder feeder = loc.GetComponentInChildren<SlimeFeeder>(true);
-            if (feeder != null)
+            if (feeder != null) _feedersByPlot[key] = feeder;
+            else _feedersByPlot.Remove(key);
+        }
+
+        private static void ClearKeysForInstance<TVal>(Dictionary<SceneKey, TVal> dict, string inst)
+        {
+            _keysToRemoveScratch.Clear();
+            foreach (SceneKey k in dict.Keys)
             {
-                _feedersByPlot[key] = feeder;
+                if (string.Equals(k.InstanceId, inst, StringComparison.Ordinal))
+                {
+                    _keysToRemoveScratch.Add(k);
+                }
             }
-            else
+            for (int i = 0; i < _keysToRemoveScratch.Count; i++)
             {
-                _feedersByPlot.Remove(key);
+                dict.Remove(_keysToRemoveScratch[i]);
             }
+            _keysToRemoveScratch.Clear();
         }
 
         public static void RefreshPlotDynamicChildren(string instanceId)
         {
             _lastDynamicRefreshTime = Time.realtimeSinceStartup;
-            _silosByPlot.Clear();
-            _feedersByPlot.Clear();
             string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            ClearKeysForInstance(_silosByPlot, inst);
+            ClearKeysForInstance(_feedersByPlot, inst);
+
+            // In Layer 1/2, GameModel reflects the currently loaded local instance only
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal))
+            {
+                return;
+            }
 
             GameModel gm = GetGameModel();
             if (gm != null)
@@ -383,7 +379,7 @@ namespace SlimeRancherMP.Core
                         LandPlotLocation loc = ResolvePlotLocation(kv.Value);
                         if (loc != null)
                         {
-                            string key = MakeKey(inst, kv.Key);
+                            SceneKey key = new SceneKey(inst, kv.Key);
                             _plots[key] = loc;
                             IndexPlotDynamicChildren(key, loc);
                         }
@@ -392,14 +388,14 @@ namespace SlimeRancherMP.Core
                 }
             }
 
-            SiloStorage[] silos = Object.FindObjectsOfType<SiloStorage>();
+            SiloStorage[] silos = UnityEngine.Object.FindObjectsOfType<SiloStorage>();
             for (int i = 0; i < silos.Length; i++)
             {
                 SiloStorage s = silos[i];
                 if (s == null) continue;
                 string pid = GetPlotIdForSilo(s);
                 if (string.IsNullOrEmpty(pid)) continue;
-                string key = MakeKey(inst, pid);
+                SceneKey key = new SceneKey(inst, pid);
                 List<SiloStorage> list;
                 if (!_silosByPlot.TryGetValue(key, out list))
                 {
@@ -409,7 +405,7 @@ namespace SlimeRancherMP.Core
                 list.Add(s);
             }
 
-            SlimeFeeder[] feeders = Object.FindObjectsOfType<SlimeFeeder>();
+            SlimeFeeder[] feeders = UnityEngine.Object.FindObjectsOfType<SlimeFeeder>();
             for (int i = 0; i < feeders.Length; i++)
             {
                 SlimeFeeder f = feeders[i];
@@ -417,16 +413,59 @@ namespace SlimeRancherMP.Core
                 LandPlotLocation loc = f.GetComponentInParent<LandPlotLocation>();
                 if (loc != null && !string.IsNullOrEmpty(loc.id))
                 {
-                    _feedersByPlot[MakeKey(inst, loc.id)] = f;
+                    _feedersByPlot[new SceneKey(inst, loc.id)] = f;
                 }
             }
+        }
+
+        private static TComp GetOrResolve<TModel, TComp>(
+            string instanceId,
+            string id,
+            Dictionary<SceneKey, TComp> cache,
+            Dictionary<string, TModel> modelDict,
+            FieldInfo gameObjField) where TComp : Component
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            RebuildIfNeeded();
+            SceneKey key = new SceneKey(inst, id);
+            TComp comp;
+            if (cache.TryGetValue(key, out comp) && comp != null) return comp;
+
+            if (modelDict != null)
+            {
+                TModel model;
+                if (modelDict.TryGetValue(id, out model) && model != null)
+                {
+                    comp = ResolveComponent<TComp>(gameObjField, model);
+                    if (comp != null)
+                    {
+                        cache[key] = comp;
+                        return comp;
+                    }
+                }
+            }
+
+            if (TryRebuildWithCooldown())
+            {
+                return cache.TryGetValue(key, out comp) ? comp : null;
+            }
+            return null;
         }
 
         public static LandPlotLocation GetPlotLocation(string instanceId, string plotId)
         {
             if (string.IsNullOrEmpty(plotId)) return null;
+            string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal)) return null;
+
             RebuildIfNeeded();
-            string key = MakeKey(instanceId, plotId);
+            SceneKey key = new SceneKey(inst, plotId);
             LandPlotLocation loc;
             if (_plots.TryGetValue(key, out loc) && loc != null) return loc;
 
@@ -457,8 +496,11 @@ namespace SlimeRancherMP.Core
         public static GadgetSite GetGadgetSite(string instanceId, string siteId)
         {
             if (string.IsNullOrEmpty(siteId)) return null;
+            string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal)) return null;
+
             RebuildIfNeeded();
-            string key = MakeKey(instanceId, siteId);
+            SceneKey key = new SceneKey(inst, siteId);
             GadgetSite site;
             if (_gadgetSites.TryGetValue(key, out site) && site != null) return site;
 
@@ -467,7 +509,7 @@ namespace SlimeRancherMP.Core
             {
                 Dictionary<string, GadgetSiteModel> sites = gm.AllGadgetSites();
                 GadgetSiteModel gsm;
-                if (sites != null && sites.TryGetValue(siteId, out gsm))
+                if (sites != null && sites.TryGetValue(siteId, out gsm) && gsm != null)
                 {
                     site = ResolveGadgetSite(gsm);
                     if (site != null)
@@ -487,195 +529,48 @@ namespace SlimeRancherMP.Core
 
         public static AccessDoor GetDoor(string instanceId, string doorId)
         {
-            if (string.IsNullOrEmpty(doorId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, doorId);
-            AccessDoor door;
-            if (_doors.TryGetValue(key, out door) && door != null) return door;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, AccessDoorModel> doors = gm.AllDoors();
-                AccessDoorModel dm;
-                if (doors != null && doors.TryGetValue(doorId, out dm))
-                {
-                    door = ResolveComponent<AccessDoor>(AccessDoorGameObjField, dm);
-                    if (door != null)
-                    {
-                        _doors[key] = door;
-                        return door;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _doors.TryGetValue(key, out door) ? door : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, doorId, _doors, gm != null ? gm.AllDoors() : null, AccessDoorGameObjField);
         }
 
         public static GordoEat GetGordo(string instanceId, string gordoId)
         {
-            if (string.IsNullOrEmpty(gordoId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, gordoId);
-            GordoEat g;
-            if (_gordos.TryGetValue(key, out g) && g != null) return g;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, GordoModel> gordos = gm.AllGordos();
-                GordoModel model;
-                if (gordos != null && gordos.TryGetValue(gordoId, out model) && model != null)
-                {
-                    g = ResolveComponent<GordoEat>(GordoGameObjField, model);
-                    if (g != null)
-                    {
-                        _gordos[key] = g;
-                        return g;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _gordos.TryGetValue(key, out g) ? g : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, gordoId, _gordos, gm != null ? gm.AllGordos() : null, GordoGameObjField);
         }
 
         public static TreasurePod GetPod(string instanceId, string podId)
         {
-            if (string.IsNullOrEmpty(podId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, podId);
-            TreasurePod p;
-            if (_pods.TryGetValue(key, out p) && p != null) return p;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, TreasurePodModel> pods = gm.AllPods();
-                TreasurePodModel pm;
-                if (pods != null && pods.TryGetValue(podId, out pm))
-                {
-                    p = ResolveComponent<TreasurePod>(TreasurePodGameObjField, pm);
-                    if (p != null)
-                    {
-                        _pods[key] = p;
-                        return p;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _pods.TryGetValue(key, out p) ? p : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, podId, _pods, gm != null ? gm.AllPods() : null, TreasurePodGameObjField);
         }
 
         public static PuzzleSlot GetPuzzleSlot(string instanceId, string slotId)
         {
-            if (string.IsNullOrEmpty(slotId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, slotId);
-            PuzzleSlot s;
-            if (_puzzleSlots.TryGetValue(key, out s) && s != null) return s;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, PuzzleSlotModel> slots = gm.AllSlots();
-                PuzzleSlotModel sm;
-                if (slots != null && slots.TryGetValue(slotId, out sm))
-                {
-                    s = ResolveComponent<PuzzleSlot>(PuzzleSlotGameObjField, sm);
-                    if (s != null)
-                    {
-                        _puzzleSlots[key] = s;
-                        return s;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _puzzleSlots.TryGetValue(key, out s) ? s : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, slotId, _puzzleSlots, gm != null ? gm.AllSlots() : null, PuzzleSlotGameObjField);
         }
 
         public static Oasis GetOasis(string instanceId, string oasisId)
         {
-            if (string.IsNullOrEmpty(oasisId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, oasisId);
-            Oasis o;
-            if (_oases.TryGetValue(key, out o) && o != null) return o;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, OasisModel> oases = gm.AllOases();
-                OasisModel om;
-                if (oases != null && oases.TryGetValue(oasisId, out om))
-                {
-                    o = ResolveComponent<Oasis>(OasisGameObjField, om);
-                    if (o != null)
-                    {
-                        _oases[key] = o;
-                        return o;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _oases.TryGetValue(key, out o) ? o : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, oasisId, _oases, gm != null ? gm.AllOases() : null, OasisGameObjField);
         }
 
         public static WorldStateMasterSwitch GetSwitch(string instanceId, string switchId)
         {
-            if (string.IsNullOrEmpty(switchId)) return null;
-            RebuildIfNeeded();
-            string key = MakeKey(instanceId, switchId);
-            WorldStateMasterSwitch sw;
-            if (_switches.TryGetValue(key, out sw) && sw != null) return sw;
-
             GameModel gm = GetGameModel();
-            if (gm != null)
-            {
-                Dictionary<string, MasterSwitchModel> switches = gm.AllSwitches();
-                MasterSwitchModel sm;
-                if (switches != null && switches.TryGetValue(switchId, out sm))
-                {
-                    sw = ResolveComponent<WorldStateMasterSwitch>(SwitchGameObjField, sm);
-                    if (sw != null)
-                    {
-                        _switches[key] = sw;
-                        return sw;
-                    }
-                }
-            }
-
-            if (TryRebuildWithCooldown())
-            {
-                return _switches.TryGetValue(key, out sw) ? sw : null;
-            }
-            return null;
+            return GetOrResolve(instanceId, switchId, _switches, gm != null ? gm.AllSwitches() : null, SwitchGameObjField);
         }
 
         public static List<SiloStorage> GetSilosForPlot(string instanceId, string plotId)
         {
             if (string.IsNullOrEmpty(plotId)) return null;
+            string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal)) return null;
+
             RebuildIfNeeded();
-            string key = MakeKey(instanceId, plotId);
+            SceneKey key = new SceneKey(inst, plotId);
             List<SiloStorage> list;
             if (_silosByPlot.TryGetValue(key, out list) && list != null && list.Count > 0)
             {
@@ -687,8 +582,7 @@ namespace SlimeRancherMP.Core
                 if (allValid) return list;
             }
 
-            // O(1) direct plot child refresh (works even if plot is currently hibernated)
-            LandPlotLocation loc = GetPlotLocation(instanceId, plotId);
+            LandPlotLocation loc = GetPlotLocation(inst, plotId);
             if (loc != null)
             {
                 IndexPlotDynamicChildren(key, loc);
@@ -698,7 +592,7 @@ namespace SlimeRancherMP.Core
                 }
             }
 
-            if (TryRefreshDynamicWithCooldown(instanceId))
+            if (TryRefreshDynamicWithCooldown(inst))
             {
                 return _silosByPlot.TryGetValue(key, out list) ? list : null;
             }
@@ -708,13 +602,15 @@ namespace SlimeRancherMP.Core
         public static SlimeFeeder GetFeederForPlot(string instanceId, string plotId)
         {
             if (string.IsNullOrEmpty(plotId)) return null;
+            string inst = SessionIdentity.NormalizeInstanceId(instanceId);
+            if (!string.Equals(inst, SessionIdentity.LocalInstanceId, StringComparison.Ordinal)) return null;
+
             RebuildIfNeeded();
-            string key = MakeKey(instanceId, plotId);
+            SceneKey key = new SceneKey(inst, plotId);
             SlimeFeeder feeder;
             if (_feedersByPlot.TryGetValue(key, out feeder) && feeder != null) return feeder;
 
-            // O(1) direct plot child refresh (works even if plot is currently hibernated)
-            LandPlotLocation loc = GetPlotLocation(instanceId, plotId);
+            LandPlotLocation loc = GetPlotLocation(inst, plotId);
             if (loc != null)
             {
                 IndexPlotDynamicChildren(key, loc);
@@ -724,7 +620,7 @@ namespace SlimeRancherMP.Core
                 }
             }
 
-            if (TryRefreshDynamicWithCooldown(instanceId))
+            if (TryRefreshDynamicWithCooldown(inst))
             {
                 return _feedersByPlot.TryGetValue(key, out feeder) ? feeder : null;
             }
@@ -739,16 +635,20 @@ namespace SlimeRancherMP.Core
 
             if (SiloModelField != null && LandPlotGameObjField != null)
             {
-                LandPlotModel lpm = SiloModelField.GetValue(silo) as LandPlotModel;
-                if (lpm != null)
+                try
                 {
-                    GameObject go = LandPlotGameObjField.GetValue(lpm) as GameObject;
-                    if (go != null)
+                    LandPlotModel lpm = SiloModelField.GetValue(silo) as LandPlotModel;
+                    if (lpm != null)
                     {
-                        LandPlotLocation loc2 = go.GetComponentInParent<LandPlotLocation>();
-                        if (loc2 != null) return loc2.id;
+                        GameObject go = LandPlotGameObjField.GetValue(lpm) as GameObject;
+                        if (go != null)
+                        {
+                            LandPlotLocation loc2 = go.GetComponentInParent<LandPlotLocation>();
+                            if (loc2 != null) return loc2.id;
+                        }
                     }
                 }
+                catch { }
             }
             return null;
         }
@@ -758,8 +658,12 @@ namespace SlimeRancherMP.Core
             if (site == null) return null;
             if (GadgetSiteModelField != null)
             {
-                GadgetSiteModel gsm = GadgetSiteModelField.GetValue(site) as GadgetSiteModel;
-                if (gsm != null && !string.IsNullOrEmpty(gsm.id)) return gsm.id;
+                try
+                {
+                    GadgetSiteModel gsm = GadgetSiteModelField.GetValue(site) as GadgetSiteModel;
+                    if (gsm != null && !string.IsNullOrEmpty(gsm.id)) return gsm.id;
+                }
+                catch { }
             }
             IdHandler idh = site.GetComponent<IdHandler>();
             return idh != null ? idh.id : null;

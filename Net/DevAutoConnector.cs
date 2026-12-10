@@ -25,8 +25,10 @@ namespace SlimeRancherMP.Net
         private int _positionPassesRemaining;
         private float _nextPositionTime;
 
+        private float _hostSaveTriggeredAt = -1f;
         private const float PollInterval = 0.25f;
         private const float ClientRetryInterval = 1.5f;
+        private const float HostLoadTimeoutSeconds = 30.0f;
         private const int MaxClientAttempts = 40;
 
         private void Update()
@@ -104,6 +106,7 @@ namespace SlimeRancherMP.Net
                 }
 
                 _hostSaveTriggered = true;
+                _hostSaveTriggeredAt = Time.realtimeSinceStartup;
                 Plugin.Log.LogInfo(string.Format("[SRMP Auto] Cargando partida '{0}' ({1})...", target.name, target.saveName));
                 asd.BeginLoad(target.name, target.saveName, null);
                 return;
@@ -112,6 +115,11 @@ namespace SlimeRancherMP.Net
             if (Levels.isSpecial() || SceneContext.Instance == null || SceneContext.Instance.Player == null)
             {
                 _worldReadyAt = -1f;
+                if (_hostSaveTriggeredAt > 0f && (Time.realtimeSinceStartup - _hostSaveTriggeredAt) > HostLoadTimeoutSeconds)
+                {
+                    Plugin.Log.LogWarning("[SRMP Auto] Tiempo agotado esperando carga de partida Host.");
+                    Destroy(this);
+                }
                 return;
             }
 
@@ -127,7 +135,10 @@ namespace SlimeRancherMP.Net
             {
                 int port = plugin.EffectivePort;
                 Plugin.Log.LogInfo("[SRMP Auto] Iniciando Host automatico en puerto " + port + "...");
-                net.StartHost(port);
+                if (!net.StartHost(port))
+                {
+                    Plugin.Log.LogWarning("[SRMP Auto] No se pudo iniciar Host automatico en puerto " + port + ".");
+                }
             }
 
             if (!_worldWindowPositioned)
@@ -140,14 +151,22 @@ namespace SlimeRancherMP.Net
 
         private void UpdateClient(Plugin plugin, NetworkManager net)
         {
-            if (!Levels.isSpecial() && net.IsConnectedOrHosting)
+            if (!Levels.isSpecial())
             {
-                if (!_worldWindowPositioned)
+                if (net.IsConnectedOrHosting)
                 {
-                    _worldWindowPositioned = true;
-                    TryPositionWindow(plugin);
+                    if (!_worldWindowPositioned)
+                    {
+                        _worldWindowPositioned = true;
+                        TryPositionWindow(plugin);
+                    }
+                    _taskCompleted = true;
                 }
-                _taskCompleted = true;
+                else if (!_menuSeen)
+                {
+                    // Hot-reloaded while already inside a world and disconnected: don't poll MainMenuUI forever
+                    _taskCompleted = true;
+                }
                 return;
             }
 
@@ -197,10 +216,17 @@ namespace SlimeRancherMP.Net
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 if (mi != null)
                 {
-                    List<GameData.Summary> saves = mi.Invoke(asd, new object[] { requestedGameName }) as List<GameData.Summary>;
-                    if (saves != null && saves.Count > 0)
+                    try
                     {
-                        return saves[0];
+                        List<GameData.Summary> saves = mi.Invoke(asd, new object[] { requestedGameName }) as List<GameData.Summary>;
+                        if (saves != null && saves.Count > 0)
+                        {
+                            return saves[0];
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log.LogWarning("[SRMP Auto] Error buscando partida '" + requestedGameName + "': " + ex.Message);
                     }
                 }
                 Plugin.Log.LogWarning("[SRMP Auto] No se encontro la partida '" + requestedGameName + "', usando Continuar.");
@@ -216,7 +242,9 @@ namespace SlimeRancherMP.Net
 
         private void TryPositionWindow(Plugin plugin)
         {
-            if (!plugin.CliWindowX.HasValue || !plugin.CliWindowY.HasValue) return;
+            bool hasPos = plugin.CliWindowX.HasValue && plugin.CliWindowY.HasValue;
+            bool hasSize = plugin.CliWindowW.HasValue && plugin.CliWindowH.HasValue;
+            if (!hasPos && !hasSize) return;
             _positionPassesRemaining = 3;
             _nextPositionTime = Time.realtimeSinceStartup + 0.5f;
             ApplyWindowPosition(plugin);
@@ -235,10 +263,15 @@ namespace SlimeRancherMP.Net
             }
 
             if (!plugin.CliWindowX.HasValue || !plugin.CliWindowY.HasValue) return;
+            if (Application.platform != RuntimePlatform.WindowsPlayer && Application.platform != RuntimePlatform.WindowsEditor) return;
 
             try
             {
-                int currentPid = Process.GetCurrentProcess().Id;
+                int currentPid;
+                using (Process proc = Process.GetCurrentProcess())
+                {
+                    currentPid = proc.Id;
+                }
                 IntPtr foundHwnd = IntPtr.Zero;
                 StringBuilder cls = new StringBuilder(64);
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)

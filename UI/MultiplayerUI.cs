@@ -11,9 +11,17 @@ namespace SlimeRancherMP.UI
     {
         public static bool ShouldCaptureInput { get; private set; }
 
+        public static void ResetStaticState()
+        {
+            ShouldCaptureInput = false;
+        }
+
         private bool _showMenu = false;
         private bool _showQaTools = false;
         private bool _chatFocused = false;
+        private bool _eatNextQuickChatY = false;
+        private float _configSaveDueAt = -1f;
+        private readonly List<Action> _deferredUiActions = new List<Action>(4);
         private Rect _windowRect = new Rect(30, 60, 470, 690);
         private Rect _qaWindowRect = new Rect(515, 60, 300, 340);
         private Vector2 _chatScroll;
@@ -25,19 +33,74 @@ namespace SlimeRancherMP.UI
         private string _relayPortInput = "27016";
         private string _cloudUrlInput = "http://127.0.0.1:27017";
         private string _roomCodeInput = "";
+        private string _eosCodeInput = "";
         private string _steamCodeInput = "";
         private string _p2pHostCodeInput = "";
         private string _p2pPunchCodeInput = "";
         private bool _steamFriendsOnly = false;
-        private int _connTab = 0; // 0 = Steam, 1 = P2P Directo (Sin Server), 2 = Sala Online, 3 = TCP LAN
+        private int _connTab = 0; // 0 = Online (EOS Gratis), 1 = Steam, 2 = P2P Directo, 3 = Avanzado (Relay/TCP)
         private string _nameInput = "Beatrix";
         private string _chatInput = "";
         private bool _initializedInputs = false;
         private P2PEndpointBundle _localAdapterSnapshot;
-        private static readonly string[] ConnTabLabels = new string[] { "Steam", "P2P Directo", "Sala Online", "TCP LAN" };
+        private static readonly string[] ConnTabLabels = new string[] { "Online", "Steam", "P2P Directo", "Avanzado" };
+
+        private void OnDestroy()
+        {
+            FlushDebouncedConfigSave(true);
+            _showMenu = false;
+            _chatFocused = false;
+            ShouldCaptureInput = false;
+        }
+
+        private void ScheduleConfigSave()
+        {
+            _configSaveDueAt = Time.realtimeSinceStartup + 0.5f;
+        }
+
+        private void FlushDebouncedConfigSave(bool force)
+        {
+            if (_configSaveDueAt < 0f) return;
+            if (!force && Time.realtimeSinceStartup < _configSaveDueAt) return;
+            _configSaveDueAt = -1f;
+            if (Plugin.Instance != null)
+            {
+                Plugin.Instance.Config.Save();
+            }
+        }
+
+        private static bool IsGamePausedOrMenuOpen()
+        {
+            if (Levels.isSpecial()) return true;
+            if (SceneContext.Instance != null && SceneContext.Instance.TimeDirector != null && SceneContext.Instance.TimeDirector.HasPauser())
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private void DeferUiAction(Action act)
+        {
+            if (act != null) _deferredUiActions.Add(act);
+        }
+
+        private static Rect ClampRectToScreen(Rect r)
+        {
+            float maxW = Math.Max(200f, Screen.width - 20f);
+            float maxH = Math.Max(200f, Screen.height - 20f);
+            if (r.width > maxW) r.width = maxW;
+            if (r.height > maxH) r.height = maxH;
+            if (r.x < 0f) r.x = 0f;
+            if (r.y < 0f) r.y = 0f;
+            if (r.x + r.width > Screen.width) r.x = Math.Max(0f, Screen.width - r.width);
+            if (r.y + r.height > Screen.height) r.y = Math.Max(0f, Screen.height - r.height);
+            return r;
+        }
 
         private void Update()
         {
+            FlushDebouncedConfigSave(false);
+
             if (Plugin.Instance != null && Plugin.Instance.RunInBackground.Value && !Application.runInBackground)
             {
                 Application.runInBackground = true;
@@ -56,11 +119,15 @@ namespace SlimeRancherMP.UI
                 }
                 else if (string.Equals(Plugin.Instance.TransportMode.Value, "UDP", StringComparison.OrdinalIgnoreCase))
                 {
-                    _connTab = (!string.IsNullOrEmpty(_relayHostInput) && _relayHostInput != "127.0.0.1") ? 2 : 1;
+                    _connTab = 2;
+                }
+                else if (string.Equals(Plugin.Instance.TransportMode.Value, "STEAM", StringComparison.OrdinalIgnoreCase))
+                {
+                    _connTab = SteamTransport.IsSteamAvailable() ? 1 : 0;
                 }
                 else
                 {
-                    _connTab = SteamTransport.IsSteamAvailable() ? 0 : 1;
+                    _connTab = EosTransport.IsAvailable() ? 0 : (SteamTransport.IsSteamAvailable() ? 1 : 2);
                 }
                 _localAdapterSnapshot = new P2PEndpointBundle();
                 NatTraversalHelper.DetectLocalAdapters(_localAdapterSnapshot);
@@ -78,15 +145,17 @@ namespace SlimeRancherMP.UI
                 UpdateCursorState();
             }
 
-            if (!_showMenu && Input.GetKeyDown(KeyCode.Y) && !Levels.isSpecial())
+            if (!_showMenu && !_chatFocused && Input.GetKeyDown(KeyCode.Y) && !IsGamePausedOrMenuOpen())
             {
                 _chatFocused = true;
+                _eatNextQuickChatY = true;
                 UpdateCursorState();
             }
 
             if (_chatFocused && Input.GetKeyDown(KeyCode.Escape))
             {
                 _chatFocused = false;
+                _eatNextQuickChatY = false;
                 _chatInput = "";
                 UpdateCursorState();
             }
@@ -101,7 +170,7 @@ namespace SlimeRancherMP.UI
                 Cursor.visible = true;
                 Cursor.lockState = CursorLockMode.None;
             }
-            else if (!Levels.isSpecial())
+            else if (!IsGamePausedOrMenuOpen())
             {
                 Cursor.visible = false;
                 Cursor.lockState = CursorLockMode.Locked;
@@ -126,11 +195,23 @@ namespace SlimeRancherMP.UI
 
             if (_showMenu)
             {
+                _windowRect = ClampRectToScreen(_windowRect);
                 _windowRect = GUI.Window(94120, _windowRect, DrawMenuWindow, "SlimeRancherMP v" + Plugin.PluginVersion + "  [F10 Cerrar]");
                 if (_showQaTools)
                 {
+                    _qaWindowRect = ClampRectToScreen(_qaWindowRect);
                     _qaWindowRect = GUI.Window(94121, _qaWindowRect, DrawQaWindow, "Herramientas QA (Pruebas)");
                 }
+            }
+
+            if (_deferredUiActions.Count > 0)
+            {
+                for (int i = 0; i < _deferredUiActions.Count; i++)
+                {
+                    try { _deferredUiActions[i](); }
+                    catch (Exception ex) { if (Plugin.Log != null) Plugin.Log.LogWarning("[SRMP] Error en accion UI: " + ex.Message); }
+                }
+                _deferredUiActions.Clear();
             }
         }
 
@@ -182,11 +263,17 @@ namespace SlimeRancherMP.UI
         private void DrawQuickChatBar(NetworkManager net)
         {
             Event e = Event.current;
+            if (_eatNextQuickChatY && e.type == EventType.KeyDown && (e.keyCode == KeyCode.Y || e.character == 'y' || e.character == 'Y'))
+            {
+                _eatNextQuickChatY = false;
+                e.Use();
+            }
             if (e.type == EventType.KeyDown && (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter))
             {
                 net.SendChat(_chatInput);
                 _chatInput = "";
                 _chatFocused = false;
+                _eatNextQuickChatY = false;
                 UpdateCursorState();
                 e.Use();
                 return;
@@ -238,7 +325,7 @@ namespace SlimeRancherMP.UI
                 if (cfg != null && string.IsNullOrEmpty(cfg.CliNameOverride))
                 {
                     cfg.PlayerName.Value = _nameInput;
-                    cfg.Config.Save();
+                    ScheduleConfigSave();
                 }
             }
             GUILayout.EndHorizontal();
@@ -263,16 +350,59 @@ namespace SlimeRancherMP.UI
 
             if (_connTab == 0)
             {
+                // EOS Anonymous DeviceID Lobby + P2P Relay (0 EUR, 0 accounts, 0 VPN, 100% CGNAT, cross-store)
+                bool eosReady = EosTransport.IsAvailable();
+                if (eosReady)
+                {
+                    GUILayout.Label("<color=#7CFFB2><b>Online Directo (Gratis)</b></color> — sin cuentas, sin VPN, salta CGNAT y funciona en Steam/Epic/GOG.");
+                }
+                else
+                {
+                    GUILayout.Label("<color=#FF8888>EOSSDK-Win64-Shipping.dll no encontrado.</color> " + EosTransport.UnavailableReason);
+                }
+
+                if (net.IsEosSession && !string.IsNullOrEmpty(net.ActiveRoomCode))
+                {
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("<b>Codigo de Sala:</b>", GUILayout.Width(108));
+                    GUILayout.TextField(net.ActiveRoomCode, 12);
+                    if (GUILayout.Button("Copiar", GUILayout.Width(64)))
+                    {
+                        GUIUtility.systemCopyBuffer = net.ActiveRoomCode;
+                        net.AddSystemChat("Codigo de sala " + net.ActiveRoomCode + " copiado al portapapeles.");
+                    }
+                    GUILayout.EndHorizontal();
+                }
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Codigo:", GUILayout.Width(52));
+                _eosCodeInput = GUILayout.TextField(_eosCodeInput, 12, GUILayout.Width(120)).ToUpperInvariant();
+                GUI.enabled = eosReady && !net.IsConnectedOrHosting;
+                if (GUILayout.Button("Crear Sala", GUILayout.Height(28)))
+                {
+                    DeferUiAction(delegate () { SaveEosDefault(); net.StartEosHost(); });
+                }
+                if (GUILayout.Button("Unirse", GUILayout.Height(28)))
+                {
+                    string code = _eosCodeInput;
+                    DeferUiAction(delegate () { SaveEosDefault(); net.ConnectEosRoom(code); });
+                }
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+                GUILayout.Label("<i>Host: pulsa Crear Sala y pasa el codigo de 6 letras. Amigo: pegalo y pulsa Unirse.</i>");
+            }
+            else if (_connTab == 1)
+            {
                 // Native Steamworks P2P + Steam Lobby mode (Slime Rancher AppID 433340, zero port forwarding)
                 bool steamReady = SteamTransport.IsSteamAvailable();
                 if (steamReady)
                 {
                     string steamUser = SteamTransport.GetLocalSteamName();
-                    GUILayout.Label("Steam listo: <b>" + (string.IsNullOrEmpty(steamUser) ? "Conectado" : steamUser) + "</b> (P2P sin abrir puertos)");
+                    GUILayout.Label("Steam listo: <b>" + (string.IsNullOrEmpty(steamUser) ? "Conectado" : steamUser) + "</b> (invitaciones de amigos sin abrir puertos)");
                 }
                 else
                 {
-                    GUILayout.Label("<color=#FF8888>Steam no detectado.</color> Inicia el juego desde Steam o usa Sala Online / UDP.");
+                    GUILayout.Label("<color=#FF8888>Steam no detectado.</color> Usa la pestana <b>Online</b> o <b>P2P Directo</b>.");
                 }
 
                 GUI.enabled = steamReady && !net.IsConnectedOrHosting;
@@ -306,19 +436,19 @@ namespace SlimeRancherMP.UI
                 GUI.enabled = steamReady && !net.IsConnectedOrHosting;
                 if (GUILayout.Button("Crear en Steam", GUILayout.Height(26)))
                 {
-                    SaveSteamDefault();
-                    net.StartSteamHost(_steamFriendsOnly);
+                    bool friendsOnly = _steamFriendsOnly;
+                    DeferUiAction(delegate () { SaveSteamDefault(); net.StartSteamHost(friendsOnly); });
                 }
                 if (GUILayout.Button("Unirse", GUILayout.Height(26)))
                 {
-                    SaveSteamDefault();
-                    net.ConnectSteamLobbyCode(_steamCodeInput);
+                    string code = _steamCodeInput;
+                    DeferUiAction(delegate () { SaveSteamDefault(); net.ConnectSteamLobbyCode(code); });
                 }
                 GUI.enabled = true;
                 GUILayout.EndHorizontal();
                 GUILayout.Label("<i>Tip: tus amigos tambien pueden hacer clic derecho en Steam -> Unirse a partida.</i>");
             }
-            else if (_connTab == 1)
+            else if (_connTab == 2)
             {
                 // Serverless P2P (STUN Hole Punching + IPv6 + UPnP) + Direct IP / Free Mesh VPN (Radmin/Tailscale/ZeroTier)
                 GUILayout.Label("<b>P2P Sin Servidor</b> (IPv6 / UPnP / STUN Hole Punching)");
@@ -384,19 +514,20 @@ namespace SlimeRancherMP.UI
                 GUI.enabled = !net.IsConnectedOrHosting;
                 if (GUILayout.Button("Crear Host P2P", GUILayout.Height(25)))
                 {
-                    SaveConnDefaults(port, false);
-                    net.StartServerlessP2PHost(port);
+                    int p = port;
+                    DeferUiAction(delegate () { SaveConnDefaults(p, false); net.StartServerlessP2PHost(p); });
                 }
                 if (GUILayout.Button("Unirse P2P", GUILayout.Height(25)))
                 {
-                    SaveConnDefaults(port, false);
-                    net.ConnectServerlessP2P(_p2pHostCodeInput);
+                    int p = port;
+                    string hc = _p2pHostCodeInput;
+                    DeferUiAction(delegate () { SaveConnDefaults(p, false); net.ConnectServerlessP2P(hc); });
                 }
                 GUI.enabled = true;
                 GUILayout.EndHorizontal();
 
                 GUILayout.Space(4);
-                GUILayout.Label("<b>IP Directa / VPN Gratuita</b> (Radmin VPN, Tailscale, ZeroTier, LAN, IPv6)");
+                GUILayout.Label("<b>IP Directa / LAN / VPN</b> (Radmin VPN, Tailscale, IPv6)");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("IP:", GUILayout.Width(24));
                 _ipInput = GUILayout.TextField(_ipInput, 64, GUILayout.Width(175));
@@ -408,22 +539,22 @@ namespace SlimeRancherMP.UI
                 GUI.enabled = !net.IsConnectedOrHosting;
                 if (GUILayout.Button("Crear Host IP", GUILayout.Height(24)))
                 {
-                    SaveConnDefaults(port, false);
-                    net.SetPreferredBackend(TransportBackend.UdpLiteNetLib);
-                    net.StartHost(port);
+                    int p = port;
+                    DeferUiAction(delegate () { SaveConnDefaults(p, false); net.SetPreferredBackend(TransportBackend.UdpLiteNetLib); net.StartHost(p); });
                 }
                 if (GUILayout.Button("Unirse por IP", GUILayout.Height(24)))
                 {
-                    SaveConnDefaults(port, false);
-                    net.SetPreferredBackend(TransportBackend.UdpLiteNetLib);
-                    net.Connect(_ipInput.Trim(), port);
+                    int p = port;
+                    string ip = _ipInput.Trim();
+                    DeferUiAction(delegate () { SaveConnDefaults(p, false); net.SetPreferredBackend(TransportBackend.UdpLiteNetLib); net.Connect(ip, p); });
                 }
                 GUI.enabled = true;
                 GUILayout.EndHorizontal();
             }
-            else if (_connTab == 2)
+            else
             {
-                // Online Room Code mode (LiteNetLib + NAT Punchthrough + RelayServer)
+                // Advanced: Self-hosted RelayServer + TCP LAN
+                GUILayout.Label("<b>Relay propio (opcional)</b>");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Relay:", GUILayout.Width(42));
                 _relayHostInput = GUILayout.TextField(_relayHostInput, 64, GUILayout.Width(175));
@@ -431,34 +562,28 @@ namespace SlimeRancherMP.UI
                 _relayPortInput = GUILayout.TextField(_relayPortInput, 6, GUILayout.Width(60));
                 GUILayout.EndHorizontal();
 
-                if (net.Role == NetworkRole.Host && !string.IsNullOrEmpty(net.ActiveRoomCode))
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label("<b>Codigo de Sala:</b>", GUILayout.Width(115));
-                    GUILayout.TextField(net.ActiveRoomCode, 12);
-                    GUILayout.EndHorizontal();
-                }
-
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Codigo:", GUILayout.Width(52));
                 _roomCodeInput = GUILayout.TextField(_roomCodeInput, 12, GUILayout.Width(110)).ToUpperInvariant();
                 GUI.enabled = !net.IsConnectedOrHosting;
-                if (GUILayout.Button("Crear Sala Online", GUILayout.Height(26)))
+                if (GUILayout.Button("Crear Sala", GUILayout.Height(24)))
                 {
-                    SaveRelayDefaults(relayPort);
-                    net.StartOnlineHost(_relayHostInput.Trim(), relayPort);
+                    int rp = relayPort;
+                    string rh = _relayHostInput.Trim();
+                    DeferUiAction(delegate () { SaveRelayDefaults(rp); net.StartOnlineHost(rh, rp); });
                 }
-                if (GUILayout.Button("Unirse", GUILayout.Height(26)))
+                if (GUILayout.Button("Unirse", GUILayout.Height(24)))
                 {
-                    SaveRelayDefaults(relayPort);
-                    net.ConnectOnlineRoom(_relayHostInput.Trim(), relayPort, _roomCodeInput);
+                    int rp = relayPort;
+                    string rh = _relayHostInput.Trim();
+                    string rc = _roomCodeInput;
+                    DeferUiAction(delegate () { SaveRelayDefaults(rp); net.ConnectOnlineRoom(rh, rp, rc); });
                 }
                 GUI.enabled = true;
                 GUILayout.EndHorizontal();
-            }
-            else
-            {
-                // TCP LAN mode
+
+                GUILayout.Space(6);
+                GUILayout.Label("<b>TCP LAN (respaldo clasico)</b>");
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("IP:", GUILayout.Width(25));
                 _ipInput = GUILayout.TextField(_ipInput, 48, GUILayout.Width(165));
@@ -468,17 +593,16 @@ namespace SlimeRancherMP.UI
 
                 GUILayout.BeginHorizontal();
                 GUI.enabled = !net.IsConnectedOrHosting;
-                if (GUILayout.Button("Crear Host TCP", GUILayout.Height(26)))
+                if (GUILayout.Button("Crear Host TCP", GUILayout.Height(24)))
                 {
-                    SaveConnDefaults(port, true);
-                    net.SetPreferredBackend(TransportBackend.TcpLan);
-                    net.StartHost(port);
+                    int p = port;
+                    DeferUiAction(delegate () { SaveConnDefaults(p, true); net.SetPreferredBackend(TransportBackend.TcpLan); net.StartHost(p); });
                 }
-                if (GUILayout.Button("Unirse TCP", GUILayout.Height(26)))
+                if (GUILayout.Button("Unirse TCP", GUILayout.Height(24)))
                 {
-                    SaveConnDefaults(port, true);
-                    net.SetPreferredBackend(TransportBackend.TcpLan);
-                    net.Connect(_ipInput.Trim(), port);
+                    int p = port;
+                    string ip = _ipInput.Trim();
+                    DeferUiAction(delegate () { SaveConnDefaults(p, true); net.SetPreferredBackend(TransportBackend.TcpLan); net.Connect(ip, p); });
                 }
                 GUI.enabled = true;
                 GUILayout.EndHorizontal();
@@ -489,20 +613,20 @@ namespace SlimeRancherMP.UI
             GUI.enabled = net.IsConnectedOrHosting;
             if (GUILayout.Button("Desconectar", GUILayout.Height(24)))
             {
-                net.Shutdown();
+                DeferUiAction(delegate () { net.Shutdown(); });
             }
             if (net.Role == NetworkRole.Host && net.PlayerCount > 1)
             {
                 if (GUILayout.Button("Ceder Host (Migrar)", GUILayout.Height(24)))
                 {
-                    net.RequestTransferHost();
+                    DeferUiAction(delegate () { net.RequestTransferHost(); });
                 }
             }
             if (net.Role == NetworkRole.Client)
             {
                 if (GUILayout.Button("Reconectar", GUILayout.Height(24)))
                 {
-                    net.Reconnect();
+                    DeferUiAction(delegate () { net.Reconnect(); });
                 }
             }
             GUI.enabled = true;
@@ -518,15 +642,19 @@ namespace SlimeRancherMP.UI
                 bool newCloudToggle = GUILayout.Toggle(cloudToggleVal, " Sincronizacion en la Nube (opcional)");
                 if (newCloudToggle != cloudToggleVal)
                 {
-                    cfg.CloudSyncDefaultEnabled.Value = newCloudToggle;
-                    cfg.Config.Save();
-                    if (SessionAuthority.IsLocalAuthority && SessionIdentity.CurrentWorld != null)
+                    bool toggled = newCloudToggle;
+                    DeferUiAction(delegate ()
                     {
-                        SessionIdentity.CurrentWorld.CloudSyncEnabled = newCloudToggle;
-                        if (WorldSyncController.Instance != null) WorldSyncController.Instance.SaveHostSidecarNow();
-                    }
+                        cfg.CloudSyncDefaultEnabled.Value = toggled;
+                        ScheduleConfigSave();
+                        if (SessionAuthority.IsLocalAuthority && SessionIdentity.CurrentWorld != null)
+                        {
+                            SessionIdentity.CurrentWorld.CloudSyncEnabled = toggled;
+                            if (WorldSyncController.Instance != null) WorldSyncController.Instance.SaveHostSidecarNow();
+                        }
+                    });
                 }
-                if (newCloudToggle)
+                if (cloudToggleVal)
                 {
                     GUILayout.BeginHorizontal();
                     GUILayout.Label("Nube:", GUILayout.Width(42));
@@ -535,7 +663,7 @@ namespace SlimeRancherMP.UI
                     {
                         _cloudUrlInput = newCloudUrl;
                         cfg.CloudSyncUrl.Value = _cloudUrlInput.Trim();
-                        cfg.Config.Save();
+                        ScheduleConfigSave();
                     }
                     GUILayout.EndHorizontal();
 
@@ -620,11 +748,13 @@ namespace SlimeRancherMP.UI
                             }
                             if (localReg != targetReg)
                             {
-                                net.AddSystemChat("No puedes teletransportarte a " + rp.Name + ": esta en otra zona/mapa.");
+                                string targetName = rp.Name;
+                                DeferUiAction(delegate () { net.AddSystemChat("No puedes teletransportarte a " + targetName + ": esta en otra zona/mapa."); });
                             }
                             else
                             {
-                                TeleportLocalPlayer(rp.Position + Vector3.up * 0.5f);
+                                Vector3 targetPos = rp.Position + Vector3.up * 0.5f;
+                                DeferUiAction(delegate () { TeleportLocalPlayer(targetPos); });
                             }
                         }
                     }
@@ -671,6 +801,13 @@ namespace SlimeRancherMP.UI
                 Plugin.Instance.DefaultPort.Value = port;
             }
             Plugin.Instance.TransportMode.Value = tcpMode ? "TCP" : "UDP";
+            Plugin.Instance.Config.Save();
+        }
+
+        private void SaveEosDefault()
+        {
+            if (Plugin.Instance == null) return;
+            Plugin.Instance.TransportMode.Value = "EOS";
             Plugin.Instance.Config.Save();
         }
 
@@ -788,8 +925,8 @@ namespace SlimeRancherMP.UI
 
         private static void TeleportLocalPlayer(Vector3 targetPos)
         {
+            if (SceneContext.Instance == null || SceneContext.Instance.Player == null) return;
             GameObject player = SceneContext.Instance.Player;
-            if (player == null) return;
             vp_FPController ctrl = player.GetComponent<vp_FPController>();
             if (ctrl != null)
             {
@@ -803,6 +940,7 @@ namespace SlimeRancherMP.UI
 
         private static void TeleportToNearestGordo()
         {
+            if (SceneContext.Instance == null || SceneContext.Instance.Player == null) return;
             GordoEat[] gordos = UnityEngine.Object.FindObjectsOfType<GordoEat>();
             Vector3 myPos = SceneContext.Instance.Player.transform.position;
             GordoEat best = null;
@@ -826,6 +964,7 @@ namespace SlimeRancherMP.UI
 
         private static void TeleportToNearestPod()
         {
+            if (SceneContext.Instance == null || SceneContext.Instance.Player == null) return;
             TreasurePod[] pods = UnityEngine.Object.FindObjectsOfType<TreasurePod>();
             Vector3 myPos = SceneContext.Instance.Player.transform.position;
             TreasurePod best = null;
@@ -849,6 +988,7 @@ namespace SlimeRancherMP.UI
 
         private static void TeleportToNearestLockedDoor()
         {
+            if (SceneContext.Instance == null || SceneContext.Instance.Player == null) return;
             AccessDoor[] doors = UnityEngine.Object.FindObjectsOfType<AccessDoor>();
             Vector3 myPos = SceneContext.Instance.Player.transform.position;
             AccessDoor best = null;
